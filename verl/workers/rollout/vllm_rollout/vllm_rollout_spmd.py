@@ -223,6 +223,13 @@ class vLLMRollout(BaseRollout):
             if hasattr(SamplingParams(), str(k)):
                 kwargs[k] = config.get(k)
 
+        # Stop strings support (e.g., stop at "</action>" for world model loss)
+        stop_strings = config.get("stop_strings", None)
+        if stop_strings:
+            kwargs["stop"] = list(stop_strings)
+            kwargs["include_stop_str_in_output"] = True
+            kwargs["detokenize"] = True  # Required for stop string matching
+
         print(f"kwargs: {kwargs}")
         self.sampling_params = SamplingParams(**kwargs)
 
@@ -339,6 +346,25 @@ class vLLMRollout(BaseRollout):
                     for i, logprob in enumerate(output.outputs[sample_id].logprobs):
                         curr_log_prob.append(logprob[response_ids[i]].logprob)
                     rollout_log_probs.append(curr_log_prob)
+
+            # If stop strings are configured, vLLM stops before generating EOS.
+            # Append EOS to each response so get_response_mask works correctly.
+            # Only append if length < max response length to keep all workers' tensors aligned.
+            if self.sampling_params.stop:
+                append_eos_id = eos_token_id if isinstance(eos_token_id, int) else eos_token_id[0]
+                max_resp_len = self.config.response_length
+                new_response = []
+                new_log_probs = []
+                for resp, lp in zip(response, rollout_log_probs):
+                    r = list(resp)
+                    l = list(lp)
+                    if len(r) < max_resp_len:
+                        r.append(append_eos_id)
+                        l.append(0.0)
+                    new_response.append(r)
+                    new_log_probs.append(l)
+                response = new_response
+                rollout_log_probs = new_log_probs
 
             response = pad_2d_list_to_length(response, self.pad_token_id, max_length=self.config.response_length).to(idx.device)
             rollout_log_probs = pad_2d_list_to_length(rollout_log_probs, -1, max_length=self.config.response_length).to(idx.device)

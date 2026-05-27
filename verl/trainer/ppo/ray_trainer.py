@@ -18,6 +18,7 @@ FSDP PPO Trainer with Ray-based single controller.
 This trainer supports model-agonistic model initialization with huggingface
 """
 
+import hashlib
 import json
 import os
 import uuid
@@ -65,6 +66,43 @@ from gigpo import core_gigpo
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
 WorkerType = Type[Worker]
+
+
+# Max episode reward per env. Used by WM coef group_scale.
+# Source: agent_system/environments/env_package/<env>/envs.py (terminal reward).
+# Key is lowercased env.env_name. Extend as new environments are added.
+# Step R_max is assumed equal to ep R_max: GiGPO step_rewards are discounted
+# returns R_t = r_t + γ R_{t+1}; in sparse-reward envs (webshop/alfworld/
+# appworld/search) max(step return) = ep R_max × γ^0 = ep R_max.
+ENV_MAX_REWARDS = {
+    "webshop":                  10.0,
+    "alfworld/alfredtwenv":     10.0,
+    "alfworld/alfredthorenv":   10.0,
+    "appworld":                 10.0,
+    "search":                    1.0,
+    "sokoban":                   1.0,
+    "gym_cards/numberline-v0":  10.0,
+    "gym_cards/ezpoints-v0":    10.0,
+    "gym_cards/points24-v0":    10.0,
+    "gym_cards/blackjack-v0":    1.5,
+}
+
+
+def _lookup_env_rmax(env_name: str) -> float:
+    """Look up the episode R_max for a given env_name (case-insensitive).
+
+    Raises KeyError with a clear message if the env is not registered — the
+    caller should either add the env to ENV_MAX_REWARDS or disable the
+    world_model_coef_group_scale feature.
+    """
+    key = env_name.lower()
+    if key in ENV_MAX_REWARDS:
+        return ENV_MAX_REWARDS[key]
+    raise KeyError(
+        f"env_name {env_name!r} has no registered R_max for WM group_scale; "
+        f"add to ENV_MAX_REWARDS (verl/trainer/ppo/ray_trainer.py) or disable "
+        f"world_model_coef_group_scale."
+    )
 
 
 class Role(Enum):
@@ -174,6 +212,8 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
     if multi_turn:
         loss_mask = data.batch["loss_mask"]
         response_mask = loss_mask[:, -response_length:]
+    elif "response_mask" in data.batch:
+        response_mask = data.batch["response_mask"]
     else:
         attention_mask = data.batch["attention_mask"]
         response_mask = attention_mask[:, -response_length:]
@@ -208,13 +248,17 @@ def apply_invalid_action_penalty(data: DataProto, invalid_action_penalty_coef=fl
 
         prompt_length = prompt_ids.shape[-1]
 
-        valid_response_length = data_item.batch['attention_mask'][prompt_length:].sum()
+        if 'response_mask' in data_item.batch.keys() and data_item.batch['response_mask'].sum().item() > 0:
+            reward_pos = int(data_item.batch['response_mask'].nonzero(as_tuple=True)[0][-1].item())
+        else:
+            valid_response_length = data_item.batch['attention_mask'][prompt_length:].sum()
+            reward_pos = int(valid_response_length.item()) - 1
 
         action_valids = data_item.non_tensor_batch['is_action_valid'].astype(np.float32)
         action_invalids = torch.tensor(1 - action_valids, dtype=torch.float32, device=prompt_ids.device).squeeze(0)
         # invalid action penalty
         # assert reward_tensor[i, valid_response_length - 1] != 0.0, f'i={i}'
-        reward_tensor[i, valid_response_length - 1] -= invalid_action_penalty_coef * action_invalids
+        reward_tensor[i, reward_pos] -= invalid_action_penalty_coef * action_invalids
 
         if 'step_rewards' in data.batch.keys():
             step_rewards[i] -= invalid_action_penalty_coef * action_invalids
@@ -239,6 +283,68 @@ def compute_response_mask(data: DataProto):
     response_length = responses.size(1)
     attention_mask = data.batch["attention_mask"]
     return attention_mask[:, -response_length:]
+
+
+def move_scores_to_response_mask_end(token_scores: torch.Tensor, response_mask: torch.Tensor) -> torch.Tensor:
+    """Move per-row scores to the last valid response token in response_mask."""
+    if token_scores.shape != response_mask.shape:
+        return token_scores
+    moved = torch.zeros_like(token_scores)
+    valid = response_mask.sum(-1) > 0
+    if valid.any():
+        last_idx = response_mask.size(-1) - 1 - response_mask.flip(-1).bool().int().argmax(dim=-1)
+        rows = torch.arange(token_scores.size(0), device=token_scores.device)
+        moved[rows[valid], last_idx[valid]] = token_scores.sum(-1)[valid]
+    return moved
+
+
+def _strip_wm_for_logprob(batch: DataProto, strip_rows: torch.Tensor = None):
+    """Zero attention_mask on WM-appended response tokens so varlen flash-attn
+    drops them from the forward pass. Returns the saved attention_mask for
+    later restoration via :func:`_restore_attention` (or ``None`` when there
+    is nothing to strip).
+
+    The first WM token of each row stays attended on purpose: verl's varlen
+    pipeline rolls labels by -1 across the packed sequence, so the LAST
+    attended token in a row picks up the FIRST attended token of the next
+    row as its log_prob label. If we stripped every WM token, the action's
+    last token would receive a cross-row label and its old/ref log_prob
+    would be wrong. Keeping WM[0] attended keeps that contamination inside
+    the WM region, which downstream PPO/KL/entropy masks already exclude.
+
+    The action-region log_probs returned by ``compute_log_prob`` /
+    ``compute_ref_log_prob`` are bit-exact equivalent to running the full
+    forward (verified on Qwen2.5-1.5B with bf16 + flash-attn varlen).
+    """
+    if "wm_obs_mask_resp" not in batch.batch:
+        return None
+    saved = batch.batch["attention_mask"]
+    wm_mask = batch.batch["wm_obs_mask_resp"].float()
+    bs, resp_len = wm_mask.shape
+    if strip_rows is not None:
+        strip_rows = strip_rows.to(device=wm_mask.device, dtype=torch.bool)
+        if strip_rows.numel() != bs:
+            raise ValueError(f"strip_rows has {strip_rows.numel()} rows, expected {bs}")
+        strip = torch.zeros_like(wm_mask)
+        strip[strip_rows] = wm_mask[strip_rows]
+    else:
+        strip = wm_mask.clone()
+    has_wm = wm_mask.sum(dim=1) > 0
+    if strip_rows is not None:
+        has_wm = has_wm & strip_rows
+    if has_wm.any():
+        first_idx = wm_mask.argmax(dim=1)  # (bs,) first 1-position per row
+        rows = torch.arange(bs, device=wm_mask.device)[has_wm]
+        strip[rows, first_idx[has_wm]] = 0.0  # keep WM[0] attended
+    new_attn = saved.clone()
+    new_attn[:, -resp_len:] = saved[:, -resp_len:] * (1 - strip.long())
+    batch.batch["attention_mask"] = new_attn
+    return saved
+
+
+def _restore_attention(batch: DataProto, saved):
+    if saved is not None:
+        batch.batch["attention_mask"] = saved
 
 
 def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, **kwargs):
@@ -274,6 +380,12 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+        if kwargs.get("use_world_model_loss", False) and (kwargs.get("world_model_coef_group_scale", False) or kwargs.get("world_model_coef_adaptive_scale", False)):
+            scores = data.batch["token_level_rewards"].sum(dim=-1)
+            with torch.no_grad():
+                batch_mean = scores.mean()
+                batch_mean_vec = torch.full_like(scores, batch_mean)
+            data.batch["wm_ep_group_mean"] = batch_mean_vec.to(advantages.device)
         if kwargs.get("use_pf_ppo", False):
             data = core_algos.compute_pf_ppo_reweight_data(
                 data,
@@ -288,7 +400,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             response_length = grpo_calculation_mask.size(1)  # Get length from the initial response mask
             grpo_calculation_mask = data.batch["loss_mask"][:, -response_length:]  # This mask is the one intended for GRPO
         # Call compute_grpo_outcome_advantage with parameters matching its definition
-        advantages, returns = core_algos.compute_grpo_outcome_advantage(
+        advantages, returns, ep_mean_vec = core_algos.compute_grpo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
             response_mask=grpo_calculation_mask,
             index=data.non_tensor_batch["uid"],
@@ -297,6 +409,8 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+        # WM coef group_scale: per-row ep group mean; step mean unavailable for GRPO.
+        data.batch["wm_ep_group_mean"] = ep_mean_vec.to(advantages.device)
     elif adv_estimator == AdvantageEstimator.GRPO_PASSK:
         advantages, returns = core_algos.compute_grpo_passk_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
@@ -334,7 +448,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
     elif adv_estimator == AdvantageEstimator.RLOO:
-        advantages, returns = core_algos.compute_rloo_outcome_advantage(
+        advantages, returns, ep_mean_vec = core_algos.compute_rloo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
             response_mask=data.batch["response_mask"],
             index=data.non_tensor_batch["uid"],
@@ -342,14 +456,18 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+        # WM coef group_scale: RLOO can use the same prompt-level group mean
+        # reward as GRPO; the leave-one-out baseline remains only for advantage.
+        data.batch["wm_ep_group_mean"] = ep_mean_vec.to(advantages.device)
     elif adv_estimator == AdvantageEstimator.GiGPO:
-        advantages, returns = core_gigpo.compute_gigpo_outcome_advantage(
-            token_level_rewards=data.batch['token_level_rewards'], # for episode group reward computing
+        advantages, returns, ep_mean_vec = core_gigpo.compute_gigpo_outcome_advantage(
+            token_level_rewards=data.batch['token_level_rewards'], # for episode advantage computing
             step_rewards=data.batch['step_rewards'], # for step group reward computing
             response_mask=data.batch['response_mask'],
             anchor_obs=data.non_tensor_batch['anchor_obs'],
             index=data.non_tensor_batch['uid'],
             traj_index=data.non_tensor_batch['traj_uid'],
+            episode_rewards=data.non_tensor_batch.get('episode_rewards', None),
             step_advantage_w=step_advantage_w,
             mode=gigpo_mode,
             enable_similarity=gigpo_enable_similarity,
@@ -357,6 +475,8 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             )
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
+        # WM coef group_scale: per-row traj-level ep group mean (no step term).
+        data.batch["wm_ep_group_mean"] = ep_mean_vec.to(advantages.device)
     else:
         raise NotImplementedError
     return data
@@ -686,7 +806,440 @@ class RayPPOTrainer:
         # Log to each configured logger
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
 
+    # ------------------------------------------------------------------
+    # V13: val rollout dump helpers — save per-sample raw artifacts so we
+    # can reconstruct & visualize val behavior offline without re-running
+    # rollout.
+    def _append_val_dump_rows(
+        self,
+        rows: list,
+        test_output_gen_batch,
+        reward_tensor,
+        scores: list,
+    ) -> None:
+        """Append one row per sample to ``rows`` for the current val mini-batch.
+
+        We keep this self-contained and fail-soft: any exception here should
+        not break validation. Model inputs/outputs are stored as token ids;
+        environment observations are stored as text. Do not use the validation
+        table accumulators here: in multi-turn environments one dataloader
+        prompt expands into multiple step rows, so global list slices are not
+        row-aligned with rollout steps.
+        """
+        try:
+            bs = test_output_gen_batch.batch['input_ids'].size(0)
+            input_ids = test_output_gen_batch.batch['input_ids']
+            responses = test_output_gen_batch.batch['responses']
+            attn = test_output_gen_batch.batch['attention_mask']
+            non_tensor = test_output_gen_batch.non_tensor_batch
+
+            prompts = test_output_gen_batch.batch.get('prompts', None)
+            resp_len = responses.size(1)
+            if prompts is not None:
+                prompt_len = prompts.size(1)
+                prompt_ids = prompts
+                prompt_attn = attn[:, :prompt_len] if attn.size(1) >= prompt_len else None
+            else:
+                prompt_len = max(input_ids.size(1) - resp_len, 0)
+                prompt_ids = input_ids[:, :prompt_len]
+                prompt_attn = attn[:, :prompt_len] if prompt_len > 0 else None
+            response_attn = attn[:, -resp_len:] if attn.size(1) >= resp_len else None
+
+            def _ids_to_list(ids, mask=None):
+                try:
+                    if mask is not None:
+                        ids = ids[mask.bool()]
+                    return [int(x) for x in ids.detach().cpu().tolist()]
+                except Exception:
+                    return []
+
+            def _nt_get(key):
+                arr = non_tensor.get(key, None)
+                return arr if arr is not None else [None] * bs
+
+            task_ids = _nt_get('task_id')
+            uids = _nt_get('uid')
+            traj_uids = _nt_get('traj_uid')
+            step_idxs = _nt_get('step_idx')
+            data_sources = _nt_get('data_source')
+            tool_calls = _nt_get('tool_callings')
+            # obs text per step (set in preprocess_single_sample; may be
+            # numpy arrays for image obs — stringify defensively)
+            anchor_obs_arr = _nt_get('anchor_obs')
+            next_obs_arr = _nt_get('next_obs_text')
+            next_anchor_obs_arr = _nt_get('next_anchor_obs')
+            dones = _nt_get('done')
+
+            def _obs_to_jsonable(o):
+                if o is None:
+                    return None
+                if isinstance(o, str):
+                    return o
+                # numpy scalar / array / anything else → string repr
+                try:
+                    import numpy as _np
+                    if isinstance(o, _np.ndarray):
+                        # skip large image arrays; just record shape/dtype
+                        if o.dtype.kind in ('U', 'S', 'O'):
+                            return o.tolist() if o.ndim == 0 else [str(x) for x in o.tolist()]
+                        return f"<ndarray shape={o.shape} dtype={o.dtype}>"
+                except Exception:
+                    pass
+                return str(o)
+
+            for i in range(bs):
+                next_env_obs = next_anchor_obs_arr[i] if next_anchor_obs_arr[i] is not None else next_obs_arr[i]
+                row = {
+                    'global_step': getattr(self, 'global_steps', -1),
+                    'task_id': None if task_ids[i] is None else str(task_ids[i]),
+                    'uid': None if uids[i] is None else str(uids[i]),
+                    'traj_uid': None if traj_uids[i] is None else str(traj_uids[i]),
+                    'step_idx': int(step_idxs[i]) if step_idxs[i] is not None else None,
+                    'data_source': None if data_sources[i] is None else str(data_sources[i]),
+                    'tool_callings': None if tool_calls[i] is None else (int(tool_calls[i]) if hasattr(tool_calls[i], '__int__') else str(tool_calls[i])),
+                    'reward': float(reward_tensor[i].sum().item()),
+                    'score': float(scores[i]),
+                    'done': bool(dones[i]) if dones[i] is not None else None,
+                    'input_ids': _ids_to_list(prompt_ids[i], prompt_attn[i] if prompt_attn is not None else None),
+                    'output_ids': _ids_to_list(responses[i], response_attn[i] if response_attn is not None else None),
+                    'env_obs': _obs_to_jsonable(anchor_obs_arr[i]),
+                    'env_next_obs': _obs_to_jsonable(next_env_obs),
+                }
+                rows.append(row)
+        except Exception as e:
+            # fail-soft: never let dump break training/validation
+            print(f"[val_rollout_dump] WARN: append row failed: {type(e).__name__}: {e}")
+
+    def _flush_val_dump_rows(self, dump_dir: str, rows: list) -> None:
+        """Write accumulated val rollout rows to parquet, with a torch fallback."""
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            step = getattr(self, 'global_steps', 0)
+            path = os.path.join(dump_dir, f"val_rollout_step{int(step):05d}.parquet")
+            try:
+                import pandas as pd
+                pd.DataFrame(rows).to_parquet(path, index=False)
+            except Exception as parquet_e:
+                path = os.path.join(dump_dir, f"val_rollout_step{int(step):05d}.pt")
+                torch.save(rows, path)
+                print(
+                    f"[val_rollout_dump] WARN: parquet write failed "
+                    f"({type(parquet_e).__name__}: {parquet_e}); wrote torch data instead."
+                )
+            try:
+                kb = os.path.getsize(path) / 1024.0
+                print(f"[val_rollout_dump] wrote {len(rows)} rows → {path} ({kb:.1f} KB)")
+            except OSError:
+                print(f"[val_rollout_dump] wrote {len(rows)} rows → {path}")
+        except Exception as e:
+            print(f"[val_rollout_dump] WARN: flush failed: {type(e).__name__}: {e}")
+
+    def _maybe_dump_wm_entropy_filter_samples(
+        self,
+        batch,
+        proxy_entropy: torch.Tensor,
+        threshold: torch.Tensor,
+        kept_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        world_model_mask_before_entropy: torch.Tensor,
+        world_model_mask_after_entropy: torch.Tensor,
+        filter_ratio: float,
+    ) -> None:
+        """At validation steps, randomly dump WM entropy-filter episode samples."""
+        try:
+            test_freq = int(self.config.trainer.get("test_freq", 0))
+            is_val_step = (
+                test_freq > 0
+                and (
+                    int(getattr(self, "global_steps", 0)) % test_freq == 0
+                    or int(getattr(self, "global_steps", 0)) >= int(getattr(self, "total_training_steps", 10**18))
+                )
+            )
+            if not is_val_step:
+                return
+
+            dump_dir = self.config.trainer.get("wm_entropy_filter_dump_dir", None)
+            if not dump_dir:
+                dump_dir = self.config.actor_rollout_ref.actor.get(
+                    "world_model_entropy_filter_dump_dir", None
+                )
+            if not dump_dir:
+                return
+
+            max_episodes = int(
+                self.config.trainer.get(
+                    "wm_entropy_filter_log_episodes",
+                    self.config.actor_rollout_ref.actor.get(
+                        "world_model_entropy_filter_log_episodes", 20
+                    ),
+                )
+            )
+            if max_episodes <= 0:
+                return
+
+            input_ids = batch.batch["input_ids"]
+            responses = batch.batch["responses"]
+            attn = batch.batch["attention_mask"]
+            prompts = batch.batch.get("prompts", None)
+            resp_len = responses.size(1)
+            bs = responses.size(0)
+            response_attn = attn[:, -resp_len:] if attn.size(1) >= resp_len else None
+
+            if prompts is not None:
+                prompt_ids = prompts
+                prompt_len = prompts.size(1)
+                prompt_attn = attn[:, :prompt_len] if attn.size(1) >= prompt_len else None
+            else:
+                prompt_len = max(input_ids.size(1) - resp_len, 0)
+                prompt_ids = input_ids[:, :prompt_len]
+                prompt_attn = attn[:, :prompt_len] if prompt_len > 0 else None
+
+            wm_resp_mask = batch.batch.get("wm_loss_mask_resp", batch.batch.get("wm_obs_mask_resp", None))
+            wm_tokens_before = world_model_mask_before_entropy.sum(dim=1)
+            wm_tokens_after = world_model_mask_after_entropy.sum(dim=1)
+
+            non_tensor = batch.non_tensor_batch
+
+            def _nt_get(key):
+                arr = non_tensor.get(key, None)
+                return arr if arr is not None else [None] * bs
+
+            traj_uids = _nt_get("traj_uid")
+            uids = _nt_get("uid")
+            task_ids = _nt_get("task_id")
+            step_idxs = _nt_get("step_idx")
+            data_sources = _nt_get("data_source")
+            tool_calls = _nt_get("tool_callings")
+            anchor_obs = _nt_get("anchor_obs")
+
+            def _decode_ids(ids, mask=None, skip_special_tokens=True):
+                try:
+                    if mask is not None:
+                        ids = ids[mask.bool()]
+                    return self.tokenizer.decode(
+                        ids.detach().cpu().tolist(),
+                        skip_special_tokens=skip_special_tokens,
+                    )
+                except Exception:
+                    return None
+
+            def _jsonable(value):
+                if value is None:
+                    return None
+                if isinstance(value, (str, int, float, bool)):
+                    return value
+                try:
+                    if isinstance(value, np.ndarray):
+                        if value.dtype.kind in ("U", "S", "O"):
+                            return value.tolist() if value.ndim == 0 else [str(x) for x in value.tolist()]
+                        return f"<ndarray shape={value.shape} dtype={value.dtype}>"
+                    if hasattr(value, "item"):
+                        return value.item()
+                except Exception:
+                    pass
+                return str(value)
+
+            episode_rows = defaultdict(list)
+            eligible_episode_keys = []
+            for i in range(bs):
+                if wm_tokens_before[i].item() <= 0:
+                    continue
+                episode_key = traj_uids[i] if traj_uids[i] is not None else uids[i]
+                if episode_key is None:
+                    episode_key = f"row_{i}"
+                episode_key = str(episode_key)
+                if episode_key not in episode_rows:
+                    eligible_episode_keys.append(episode_key)
+                episode_rows[episode_key].append(i)
+
+            if not eligible_episode_keys:
+                return
+
+            seed = int(self.config.trainer.get("wm_entropy_filter_log_seed", 42))
+            rng = np.random.RandomState(seed + int(getattr(self, "global_steps", 0)))
+            if len(eligible_episode_keys) > max_episodes:
+                chosen_indices = rng.choice(len(eligible_episode_keys), size=max_episodes, replace=False)
+                chosen_episode_keys = [eligible_episode_keys[int(i)] for i in chosen_indices]
+            else:
+                chosen_episode_keys = eligible_episode_keys
+
+            def _build_episode(episode_key: str):
+                row_indices = episode_rows[episode_key]
+                rows = []
+                kept_count = 0
+                filtered_count = 0
+                for i in row_indices:
+                    kept = bool(kept_mask[i].detach().cpu().item())
+                    kept_count += int(kept)
+                    filtered_count += int(not kept)
+                    action_text = _decode_ids(
+                        responses[i],
+                        action_mask[i] if action_mask is not None else response_attn[i],
+                        skip_special_tokens=True,
+                    )
+                    wm_response_text = (
+                        _decode_ids(responses[i], wm_resp_mask[i], skip_special_tokens=True)
+                        if wm_resp_mask is not None
+                        else None
+                    )
+                    rows.append(
+                        {
+                            "row_index": int(i),
+                            "uid": None if uids[i] is None else str(uids[i]),
+                            "traj_uid": None if traj_uids[i] is None else str(traj_uids[i]),
+                            "task_id": None if task_ids[i] is None else str(task_ids[i]),
+                            "step_idx": int(step_idxs[i]) if step_idxs[i] is not None else None,
+                            "data_source": None if data_sources[i] is None else str(data_sources[i]),
+                            "tool_callings": _jsonable(tool_calls[i]),
+                            "entropy_filter_kept": kept,
+                            "entropy_filter_filtered": not kept,
+                            "proxy_entropy": float(proxy_entropy[i].detach().cpu().item()),
+                            "action_token_count": float(action_mask[i].sum().detach().cpu().item()),
+                            "wm_tokens_before_entropy_filter": float(wm_tokens_before[i].detach().cpu().item()),
+                            "wm_tokens_after_entropy_filter": float(wm_tokens_after[i].detach().cpu().item()),
+                            "prompt_text": _decode_ids(
+                                prompt_ids[i],
+                                prompt_attn[i] if prompt_attn is not None else None,
+                                skip_special_tokens=True,
+                            ),
+                            "response_text": _decode_ids(
+                                responses[i],
+                                response_attn[i] if response_attn is not None else None,
+                                skip_special_tokens=True,
+                            ),
+                            "action_text": action_text,
+                            "wm_response_text": wm_response_text,
+                            "obs_text": _jsonable(anchor_obs[i]),
+                        }
+                    )
+                return {
+                    "global_step": int(getattr(self, "global_steps", -1)),
+                    "episode_key": episode_key,
+                    "filter_ratio": float(filter_ratio),
+                    "entropy_threshold": float(threshold.detach().cpu().item()),
+                    "num_rows": len(rows),
+                    "kept_rows": kept_count,
+                    "filtered_rows": filtered_count,
+                    "rows": rows,
+                }
+
+            os.makedirs(dump_dir, exist_ok=True)
+            step = int(getattr(self, "global_steps", 0))
+            path = os.path.join(dump_dir, f"wm_entropy_filter_step{step:05d}.jsonl")
+            with open(path, "w") as f:
+                for episode_key in chosen_episode_keys:
+                    f.write(json.dumps(_build_episode(episode_key), ensure_ascii=False) + "\n")
+            print(
+                f"[wm_entropy_filter_dump] wrote {len(chosen_episode_keys)} episodes "
+                f"from {len(eligible_episode_keys)} candidates -> {path}"
+            )
+        except Exception as e:
+            print(f"[wm_entropy_filter_dump] WARN: dump failed: {type(e).__name__}: {e}")
+
     def _validate(self):
+        val_seeds = self.config.trainer.get("val_seeds", None)
+        val_env_items = list(self.val_envs.items()) if isinstance(self.val_envs, dict) else [(None, self.val_envs)]
+
+        if val_seeds is None:
+            metrics = {}
+            base_dump_dir = self.config.trainer.get('val_rollout_dump_dir', '')
+            for split_name, val_envs in val_env_items:
+                metric_prefix = f"val/{split_name}" if split_name else "val"
+                val_dump_dir = os.path.join(base_dump_dir, split_name) if base_dump_dir and split_name else base_dump_dir
+                metrics.update(self._validate_once(val_envs=val_envs, metric_prefix=metric_prefix, val_dump_dir=val_dump_dir))
+            self._write_val_summary(metrics)
+            return metrics
+
+        seeds = [int(seed) for seed in val_seeds]
+        if len(seeds) == 0:
+            metrics = {}
+            base_dump_dir = self.config.trainer.get('val_rollout_dump_dir', '')
+            for split_name, val_envs in val_env_items:
+                metric_prefix = f"val/{split_name}" if split_name else "val"
+                val_dump_dir = os.path.join(base_dump_dir, split_name) if base_dump_dir and split_name else base_dump_dir
+                metrics.update(self._validate_once(val_envs=val_envs, metric_prefix=metric_prefix, val_dump_dir=val_dump_dir))
+            self._write_val_summary(metrics)
+            return metrics
+
+        all_metrics = {}
+        metric_values = defaultdict(list)
+        base_dump_dir = self.config.trainer.get('val_rollout_dump_dir', '')
+
+        for split_name, val_envs in val_env_items:
+            split_prefix = f"val/{split_name}" if split_name else "val"
+            for seed in seeds:
+                val_env_seed = seed + 1000
+                split_msg = f" split={split_name}" if split_name else ""
+                print(f"[validation] running{split_msg} seed={seed} (val_env_seed={val_env_seed})")
+                if hasattr(val_envs, "reseed"):
+                    val_envs.reseed(val_env_seed)
+                else:
+                    print(f"[validation] WARN: val_envs does not support reseed; seed={seed} may reuse the initial validation env")
+
+                if base_dump_dir:
+                    val_dump_dir = os.path.join(base_dump_dir, split_name, f"seed_{seed}") if split_name else os.path.join(base_dump_dir, f"seed_{seed}")
+                else:
+                    val_dump_dir = None
+                seed_prefix = f"{split_prefix}/seed_{seed}"
+                seed_metrics = self._validate_once(
+                    val_envs=val_envs,
+                    metric_prefix=seed_prefix,
+                    val_dump_dir=val_dump_dir,
+                )
+                all_metrics.update(seed_metrics)
+
+                for key, value in seed_metrics.items():
+                    if isinstance(value, (int, float, np.number)) and key.startswith(seed_prefix + "/"):
+                        base_key = f"{split_prefix}/" + key[len(seed_prefix) + 1:]
+                        metric_values[base_key].append(float(value))
+
+        for key, values in metric_values.items():
+            mean_value = float(np.mean(values))
+            std_value = float(np.std(values))
+            all_metrics[key] = mean_value
+            all_metrics[f"{key}/mean"] = mean_value
+            all_metrics[f"{key}/std"] = std_value
+
+        self._write_val_summary(all_metrics, seeds=seeds)
+        return all_metrics
+
+    def _write_val_summary(self, metrics, seeds=None):
+        summary_path = self.config.trainer.get("val_summary_path", None)
+        if not summary_path:
+            return
+
+        summary_path = os.path.abspath(summary_path)
+        os.makedirs(os.path.dirname(summary_path), exist_ok=True)
+
+        seed_lines = []
+        summary_lines = []
+        for key in sorted(metrics):
+            value = metrics[key]
+            if not isinstance(value, (int, float, np.number)):
+                continue
+            line = f"{key}\t{float(value):.10f}"
+            if "/seed_" in key:
+                seed_lines.append(line)
+            else:
+                summary_lines.append(line)
+
+        with open(summary_path, "w") as f:
+            f.write("Validation Summary\n")
+            f.write(f"global_step\t{getattr(self, 'global_steps', 0)}\n")
+            if seeds is not None:
+                f.write(f"seeds\t{','.join(str(seed) for seed in seeds)}\n")
+            f.write("\n[seed_metrics]\n")
+            f.write("\n".join(seed_lines))
+            f.write("\n\n[summary_metrics]\n")
+            f.write("\n".join(summary_lines))
+            f.write("\n")
+
+        print(f"[validation] wrote summary to {summary_path}")
+
+    def _validate_once(self, val_envs=None, metric_prefix="val", val_dump_dir=None):
+        if val_envs is None:
+            val_envs = self.val_envs
+
         reward_tensor_lst = []
         data_source_lst = []
         tool_calling_list = []
@@ -697,6 +1250,11 @@ class RayPPOTrainer:
         sample_inputs = []
         sample_outputs = []
         sample_scores = []
+
+        # V13: optional val rollout dump (model token ids + env text)
+        if val_dump_dir is None:
+            val_dump_dir = self.config.trainer.get('val_rollout_dump_dir', '')
+        val_dump_rows = [] if val_dump_dir else None
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -749,7 +1307,7 @@ class RayPPOTrainer:
             test_output_gen_batch = self.traj_collector.multi_turn_loop(
                                                     gen_batch=test_gen_batch,
                                                     actor_rollout_wg=self.actor_rollout_wg,
-                                                    envs=self.val_envs,
+                                                    envs=val_envs,
                                                     is_train=False,
                                                     )
             print('validation generation end')
@@ -768,6 +1326,15 @@ class RayPPOTrainer:
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
 
+            # V13: optionally accumulate per-sample raw rollout artifacts
+            if val_dump_rows is not None:
+                self._append_val_dump_rows(
+                    val_dump_rows,
+                    test_output_gen_batch,
+                    reward_tensor,
+                    scores,
+                )
+
             reward_tensor_lst.append(reward_tensor)
             data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
             tool_calling_list.append(test_output_gen_batch.non_tensor_batch['tool_callings'])
@@ -783,6 +1350,10 @@ class RayPPOTrainer:
                         assert test_batch.non_tensor_batch[k][0] == test_batch.non_tensor_batch[k][i], f'not all success_rate are the same, 0: {test_batch.non_tensor_batch[k][0]}, {i}: {test_batch.non_tensor_batch[k][i]}'
 
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
+
+        # V13: flush val rollout dump (one file per val call)
+        if val_dump_rows is not None and val_dump_rows:
+            self._flush_val_dump_rows(val_dump_dir, val_dump_rows)
 
         reward_tensor = torch.cat(reward_tensor_lst, dim=0).sum(-1).cpu()  # (batch_size,)
         data_sources = np.concatenate(data_source_lst, axis=0)
@@ -813,15 +1384,15 @@ class RayPPOTrainer:
 
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
-            metric_dict[f'val/{data_source}/test_score'] = np.mean(rewards)
+            metric_dict[f'{metric_prefix}/{data_source}/test_score'] = np.mean(rewards)
 
         for data_source, tool_calls in data_source_tool_calling.items():
-            metric_dict[f'val/{data_source}/tool_call_count/mean'] = np.mean(tool_calls)
-            # metric_dict[f'val/{data_source}/tool_call_count/max'] = np.max(tool_calls)
-            # metric_dict[f'val/{data_source}/tool_call_count/min'] = np.min(tool_calls)
+            metric_dict[f'{metric_prefix}/{data_source}/tool_call_count/mean'] = np.mean(tool_calls)
+            # metric_dict[f'{metric_prefix}/{data_source}/tool_call_count/max'] = np.max(tool_calls)
+            # metric_dict[f'{metric_prefix}/{data_source}/tool_call_count/min'] = np.min(tool_calls)
 
         for k, v in success_rate.items():
-            metric_dict[f'val/{k}'] = v
+            metric_dict[f'{metric_prefix}/{k}'] = v
 
         return metric_dict
 
@@ -941,7 +1512,10 @@ class RayPPOTrainer:
             f.write(str(self.global_steps))
 
     def _load_checkpoint(self):
-        if self.config.trainer.resume_mode == "disable":
+        val_ckpt_step = self.config.trainer.get("val_ckpt_step", None)
+        use_val_ckpt_step = self.config.trainer.get("val_only", False) and val_ckpt_step is not None
+
+        if self.config.trainer.resume_mode == "disable" and not use_val_ckpt_step:
             return 0
 
         # load from hdfs
@@ -952,10 +1526,16 @@ class RayPPOTrainer:
             if not os.path.isabs(checkpoint_folder):
                 working_dir = os.getcwd()
                 checkpoint_folder = os.path.join(working_dir, checkpoint_folder)
-            global_step_folder = find_latest_ckpt_path(checkpoint_folder)  # None if no latest
+            if use_val_ckpt_step:
+                global_step_folder = os.path.join(checkpoint_folder, f"global_step_{int(val_ckpt_step)}")
+                assert os.path.isdir(global_step_folder), f"val ckpt step not found: {global_step_folder}"
+            else:
+                global_step_folder = find_latest_ckpt_path(checkpoint_folder)  # None if no latest
 
         # find global_step_folder
-        if self.config.trainer.resume_mode == "auto":
+        if use_val_ckpt_step:
+            pass
+        elif self.config.trainer.resume_mode == "auto":
             if global_step_folder is None:
                 print("Training from scratch")
                 return 0
@@ -1015,14 +1595,32 @@ class RayPPOTrainer:
 
         from verl.utils.tracking import Tracking
 
+        tracking_project_name = self.config.trainer.project_name
+        if self.config.trainer.get("val_only", False) and not tracking_project_name.endswith("_eval"):
+            tracking_project_name = f"{tracking_project_name}_eval"
+
         logger = Tracking(
-            project_name=self.config.trainer.project_name,
+            project_name=tracking_project_name,
             experiment_name=self.config.trainer.experiment_name,
             default_backend=self.config.trainer.logger,
             config=OmegaConf.to_container(self.config, resolve=True),
         )
 
         self.global_steps = 0
+
+        # WM coef group_scale / adaptive_scale: resolve R_max from env_name once.
+        # Disabled by default → no lookup, no error.
+        self._wm_ep_rmax = None
+        _wm_cfg = self.config.actor_rollout_ref.actor
+        if (
+            _wm_cfg.get("use_world_model_loss", False)
+            and (_wm_cfg.get("world_model_coef_group_scale", False) or _wm_cfg.get("world_model_coef_adaptive_scale", False))
+        ):
+            self._wm_ep_rmax = _lookup_env_rmax(self.config.env.env_name)
+            print(
+                f"[WM group/adaptive_scale] env_name={self.config.env.env_name}, "
+                f"ep_rmax={self._wm_ep_rmax}"
+            )
 
         # load checkpoint before doing anything
         self._load_checkpoint()
@@ -1118,6 +1716,194 @@ class RayPPOTrainer:
                     batch = adjust_batch(self.config, batch)
 
                     batch.batch["response_mask"] = compute_response_mask(batch)
+
+                    # Add world model mask for state prediction (V6: response obs only)
+                    if self.config.actor_rollout_ref.actor.get('use_world_model_loss', False):
+                        responses = batch.batch["responses"]
+                        response_length = responses.size(1)
+
+                        # WMv9 Strategy B provides separate wm_loss_mask_resp (answer only)
+                        # for WM loss, while wm_obs_mask_resp (ask+answer) is used for policy exclusion.
+                        # For Strategy A and V7, they are the same so wm_loss_mask_resp won't exist.
+                        if "wm_loss_mask_resp" in batch.batch:
+                            wm_for_loss = batch.batch["wm_loss_mask_resp"]
+                        elif "wm_obs_mask_resp" in batch.batch:
+                            wm_for_loss = batch.batch["wm_obs_mask_resp"]
+                        else:
+                            wm_for_loss = None
+
+                        if wm_for_loss is not None:
+                            prompt_len = batch.batch["input_ids"].size(1) - response_length
+                            prompt_zeros = torch.zeros(wm_for_loss.shape[0], prompt_len,
+                                                       dtype=wm_for_loss.dtype, device=wm_for_loss.device)
+                            world_model_mask = torch.cat([prompt_zeros, wm_for_loss], dim=1)
+                        else:
+                            # Fallback: no world model mask available
+                            world_model_mask = torch.zeros_like(batch.batch["attention_mask"], dtype=torch.float32)
+
+                        # WMv9 response-side target makes step 0 a valid
+                        # (reset_obs, action_0) -> next_obs transition, so the
+                        # legacy `step_idx > 0` exclusion (originating from
+                        # WMv2 prompt-side obs masking) has been removed.
+
+                        # Optional WM-only dedup. Zero world_model_mask on
+                        # duplicate rows so the sample still counts for policy
+                        # loss / entropy but contributes no WM CE supervision.
+                        # Dedup is global across the entire batch: any two rows
+                        # with identical token sequences (after removing padding)
+                        # produce the same WM gradient, so only one copy is kept.
+                        if self.config.actor_rollout_ref.actor.get('world_model_loss_dedup', False):
+                            input_ids = batch.batch['input_ids']
+                            attn = batch.batch['attention_mask']
+                            bs_wm = input_ids.size(0)
+                            pre_dedup_rows = 0.0
+                            if "wm_dedup_filter_filtered" in batch.non_tensor_batch:
+                                pre_dedup_rows = float(batch.non_tensor_batch["wm_dedup_filter_filtered"].astype(bool).sum())
+                            wm_candidate_rows = world_model_mask.sum(dim=1) > 0
+                            seen: set = set()
+                            dup_rows: list = []
+                            for i in range(bs_wm):
+                                # Only dedup rows that still have WM supervision
+                                # (prefiltered rows have no appended WM tokens).
+                                if not wm_candidate_rows[i].item():
+                                    continue
+                                ids_bytes = input_ids[i][attn[i] > 0].cpu().numpy().tobytes()
+                                h = hashlib.sha1(ids_bytes).digest()
+                                if h in seen:
+                                    dup_rows.append(i)
+                                else:
+                                    seen.add(h)
+                            if dup_rows:
+                                world_model_mask[dup_rows] = 0.0
+                            post_dedup_rows = float(len(dup_rows))
+                            metrics["wm_filter/dedup_prefilter_rows"] = pre_dedup_rows
+                            metrics["wm_filter/dedup_post_rows"] = post_dedup_rows
+                            metrics["wm_filter/dedup_rows"] = pre_dedup_rows + post_dedup_rows
+                            metrics["wm_filter/dedup_ratio"] = (pre_dedup_rows + post_dedup_rows) / max(bs_wm, 1)
+
+                        # Optional entropy-based filter: keep only top 50% of samples
+                        # ranked by action-token proxy entropy (higher entropy → keep WM loss).
+                        # This is independent from coef scaling. In normal multi-turn
+                        # training it is already pre-applied before WM append to avoid
+                        # wasted tokens; this block records metrics and remains a
+                        # fallback for older rollouts.
+                        if self.config.actor_rollout_ref.actor.get('world_model_entropy_filter', False):
+                            rollout_lp = batch.batch.get("rollout_log_probs", None)
+                            precomputed_entropy = "wm_entropy_filter_kept" in batch.non_tensor_batch
+                            if precomputed_entropy:
+                                kept_np = batch.non_tensor_batch["wm_entropy_filter_kept"].astype(bool)
+                                proxy_np = batch.non_tensor_batch.get(
+                                    "wm_entropy_proxy",
+                                    np.full(kept_np.shape, np.nan, dtype=np.float32),
+                                ).astype(np.float32)
+                                threshold_np = batch.non_tensor_batch.get(
+                                    "wm_entropy_threshold",
+                                    np.full(kept_np.shape, np.nan, dtype=np.float32),
+                                ).astype(np.float32)
+                                eligible_np = batch.non_tensor_batch.get(
+                                    "wm_entropy_filter_eligible",
+                                    np.ones(kept_np.shape, dtype=bool),
+                                ).astype(bool)
+                                kept_mask = torch.tensor(kept_np, dtype=torch.bool, device=world_model_mask.device)
+                                finite_proxy = np.isfinite(proxy_np)
+                                world_model_mask_before_entropy = world_model_mask.clone()
+                                world_model_mask[~kept_mask] = 0.0
+
+                                if finite_proxy.any():
+                                    threshold_val = float(threshold_np[finite_proxy][0])
+                                    proxy_entropy = torch.tensor(proxy_np, dtype=torch.float32, device=world_model_mask.device)
+                                    threshold = torch.tensor(threshold_val, dtype=torch.float32, device=world_model_mask.device)
+                                    entropy_denom = eligible_np & finite_proxy
+                                    entropy_numer = kept_np & entropy_denom
+                                    metrics["wm_filter/entropy_kept"] = float(entropy_numer.sum())
+                                    metrics["wm_filter/entropy_ratio"] = float(entropy_numer.sum()) / max(int(entropy_denom.sum()), 1)
+                                    metrics["wm_filter/entropy_threshold"] = threshold_val
+                                    metrics["wm_filter/proxy_entropy_mean"] = float(np.nanmean(proxy_np))
+                                    metrics["wm_filter/proxy_entropy_max"] = float(np.nanmax(proxy_np))
+                                    metrics["wm_filter/proxy_entropy_min"] = float(np.nanmin(proxy_np))
+                                    attention_mask = batch.batch["attention_mask"]
+                                    resp_len = responses.size(1)
+                                    resp_mask = attention_mask[:, -resp_len:].float()
+                                    if "wm_obs_mask_resp" in batch.batch:
+                                        action_mask = resp_mask * (1.0 - batch.batch["wm_obs_mask_resp"])
+                                    else:
+                                        action_mask = resp_mask
+                                    self._maybe_dump_wm_entropy_filter_samples(
+                                        batch=batch,
+                                        proxy_entropy=proxy_entropy,
+                                        threshold=threshold,
+                                        kept_mask=kept_mask,
+                                        action_mask=action_mask,
+                                        world_model_mask_before_entropy=world_model_mask_before_entropy,
+                                        world_model_mask_after_entropy=world_model_mask,
+                                        filter_ratio=self.config.actor_rollout_ref.actor.get('world_model_entropy_filter_ratio', 0.5),
+                                    )
+                                else:
+                                    metrics["wm_filter/entropy_kept"] = float(kept_mask.sum().item())
+                                    metrics["wm_filter/entropy_ratio"] = 1.0
+                            elif rollout_lp is not None:
+                                attention_mask = batch.batch["attention_mask"]
+                                resp_len = responses.size(1)
+                                resp_mask = attention_mask[:, -resp_len:].float()
+                                # Exclude obs tokens from entropy calculation (action only)
+                                if "wm_obs_mask_resp" in batch.batch:
+                                    action_mask = resp_mask * (1.0 - batch.batch["wm_obs_mask_resp"])
+                                else:
+                                    action_mask = resp_mask
+                                # Proxy entropy per sample: -mean(log_prob) over action tokens
+                                action_token_count = action_mask.sum(dim=1).clamp(min=1)
+                                proxy_entropy = -(rollout_lp * action_mask).sum(dim=1) / action_token_count
+                                # Top 50% by proxy entropy (higher = more uncertain → keep)
+                                filter_ratio = self.config.actor_rollout_ref.actor.get('world_model_entropy_filter_ratio', 0.5)
+                                world_model_mask_before_entropy = world_model_mask.clone()
+                                eligible_rows = (world_model_mask.sum(dim=1) > 0).nonzero(as_tuple=True)[0]
+                                k = max(1, int(eligible_rows.numel() * filter_ratio)) if eligible_rows.numel() > 0 else 0
+                                k = min(k, eligible_rows.numel()) if k > 0 else 0
+                                kept_mask = torch.zeros(proxy_entropy.size(0), dtype=torch.bool, device=proxy_entropy.device)
+                                if k > 0:
+                                    eligible_entropy = proxy_entropy[eligible_rows]
+                                    threshold = eligible_entropy.topk(k).values[-1]
+                                    kept_eligible = eligible_entropy >= threshold
+                                    kept_mask[eligible_rows[kept_eligible]] = True
+                                else:
+                                    threshold = torch.tensor(float("nan"), dtype=proxy_entropy.dtype, device=proxy_entropy.device)
+                                low_entropy_rows = eligible_rows[~kept_mask[eligible_rows]]
+                                if len(low_entropy_rows) > 0:
+                                    world_model_mask[low_entropy_rows] = 0.0
+                                metrics["wm_filter/entropy_kept"] = float(k)
+                                metrics["wm_filter/entropy_ratio"] = float(k) / max(eligible_rows.numel(), 1)
+                                metrics["wm_filter/entropy_threshold"] = threshold.item()
+                                metrics["wm_filter/proxy_entropy_mean"] = proxy_entropy.mean().item()
+                                metrics["wm_filter/proxy_entropy_max"] = proxy_entropy.max().item()
+                                metrics["wm_filter/proxy_entropy_min"] = proxy_entropy.min().item()
+                                self._maybe_dump_wm_entropy_filter_samples(
+                                    batch=batch,
+                                    proxy_entropy=proxy_entropy,
+                                    threshold=threshold,
+                                    kept_mask=kept_mask,
+                                    action_mask=action_mask,
+                                    world_model_mask_before_entropy=world_model_mask_before_entropy,
+                                    world_model_mask_after_entropy=world_model_mask,
+                                    filter_ratio=filter_ratio,
+                                )
+
+                        batch.batch["world_model_mask"] = world_model_mask
+
+                        if self.global_steps % 100 == 0:
+                            wm_tokens = world_model_mask.sum().item()
+                            print(f"[World Model] Obs tokens (response only, step>0): {wm_tokens}")
+
+                    is_ppo_wm = (
+                        self.config.algorithm.adv_estimator == AdvantageEstimator.GAE
+                        and self.config.actor_rollout_ref.actor.get('use_world_model_loss', False)
+                        and "wm_obs_mask_resp" in batch.batch
+                    )
+                    if is_ppo_wm:
+                        batch.batch["response_mask"] = (
+                            batch.batch["response_mask"].float()
+                            * (1.0 - batch.batch["wm_obs_mask_resp"])
+                        )
+
                     # balance the number of valid tokens on each dp rank.
                     # Note that this breaks the order of data inside the batch.
                     # Please take care when you implement group based adv computation such as GRPO and rloo
@@ -1140,12 +1926,33 @@ class RayPPOTrainer:
 
                     # recompute old_log_probs
                     with _timer("old_log_prob", timing_raw):
+                        # Strip WM-appended tokens from forward via attention_mask=0
+                        # so varlen flash-attn skips them. Action-token log_probs are
+                        # bit-exact equivalent to the full-forward path; see
+                        # _strip_wm_for_logprob() docstring for details.
+                        saved_attn_for_oldlp = _strip_wm_for_logprob(batch)
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+                        _restore_attention(batch, saved_attn_for_oldlp)
                         entropys = old_log_prob.batch["entropys"]
                         response_masks = batch.batch["response_mask"]
                         loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
-                        entropy_loss = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
-                        old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
+
+                        # When WM loss is on, exclude obs tokens from entropy metric (action only).
+                        # NOTE: actor/wm_obs_entropy was removed because WM-token entropies are no
+                        # longer computed in this forward (their attention_mask was zeroed above).
+                        # If you need that metric, re-enable it in update_policy's full forward.
+                        if self.config.actor_rollout_ref.actor.get('use_world_model_loss', False) and "wm_obs_mask_resp" in batch.batch:
+                            # action entropy: exclude entire appended WM turn (ask + answer) so
+                            # that template/ask tokens don't dilute the action-side entropy signal
+                            action_masks = response_masks.float() * (1.0 - batch.batch["wm_obs_mask_resp"])
+                            entropy_loss = agg_loss(loss_mat=entropys, loss_mask=action_masks, loss_agg_mode=loss_agg_mode)
+                            old_log_prob_metrics = {
+                                "actor/entropy_loss": entropy_loss.detach().item(),
+                            }
+                        else:
+                            entropy_loss = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
+                            old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
+
                         metrics.update(old_log_prob_metrics)
                         old_log_prob.batch.pop("entropys")
                         batch = batch.union(old_log_prob)
@@ -1158,6 +1965,11 @@ class RayPPOTrainer:
                             responses = batch.batch["responses"]
                             response_length = responses.size(1)
                             response_mask = attention_mask[:, -response_length:]
+                            # Exclude WM-appended tokens from this metric: actor old_log_probs
+                            # are 0 there (varlen dropped them) while rollout_log_probs has the
+                            # default -1.0 fill, which would manufacture a fake huge diff.
+                            if "wm_obs_mask_resp" in batch.batch:
+                                response_mask = response_mask.float() * (1.0 - batch.batch["wm_obs_mask_resp"])
 
                             rollout_probs = torch.exp(rollout_old_log_probs)
                             actor_probs = torch.exp(actor_old_log_probs)
@@ -1177,10 +1989,12 @@ class RayPPOTrainer:
                     if self.use_reference_policy:
                         # compute reference log_prob
                         with _timer("ref", timing_raw):
+                            saved_attn_for_ref = _strip_wm_for_logprob(batch)
                             if not self.ref_in_actor:
                                 ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
                             else:
                                 ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+                            _restore_attention(batch, saved_attn_for_ref)
                             batch = batch.union(ref_log_prob)
 
                     # compute values
@@ -1194,6 +2008,11 @@ class RayPPOTrainer:
                         reward_extra_infos_dict: dict[str, list]
                         if self.config.reward_model.launch_reward_fn_async:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
+                        if is_ppo_wm:
+                            reward_tensor = move_scores_to_response_mask_end(
+                                reward_tensor,
+                                batch.batch["response_mask"],
+                            )
                         batch.batch["token_level_scores"] = reward_tensor
 
                         print(f"{list(reward_extra_infos_dict.keys())=}")
@@ -1229,6 +2048,9 @@ class RayPPOTrainer:
                             use_pf_ppo=self.config.algorithm.use_pf_ppo,
                             pf_ppo_reweight_method=self.config.algorithm.pf_ppo.reweight_method,
                             pf_ppo_weight_pow=self.config.algorithm.pf_ppo.weight_pow,
+                            use_world_model_loss=self.config.actor_rollout_ref.actor.get('use_world_model_loss', False),
+                            world_model_coef_group_scale=self.config.actor_rollout_ref.actor.get('world_model_coef_group_scale', False),
+                            world_model_coef_adaptive_scale=self.config.actor_rollout_ref.actor.get('world_model_coef_adaptive_scale', False),
                             step_advantage_w=self.config.algorithm.gigpo.step_advantage_w,
                             gigpo_mode=self.config.algorithm.gigpo.mode,
                             gigpo_enable_similarity= self.config.algorithm.gigpo.enable_similarity,
@@ -1247,7 +2069,127 @@ class RayPPOTrainer:
                         # update actor
                         with _timer("update_actor", timing_raw):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
-                            actor_output = self.actor_rollout_wg.update_actor(batch)
+                            # Inject step info so actor can apply step-based
+                            # schedules (V16: linear decay on world_model_loss_coef).
+                            batch.meta_info["global_step"] = self.global_steps
+                            batch.meta_info["total_training_steps"] = self.total_training_steps
+
+                            # Dynamic WM coef scaling by advantage magnitude.
+                            # GRPO/GiGPO store per-row scalar advantage broadcast over
+                            # response positions (core_algos: scores.unsqueeze(-1)*response_mask).
+                            # We reduce each row to that scalar via masked mean over response
+                            # positions, then average |·| across the full batch. This gives
+                            # one batch-level factor used by all micro-batches / PPO epochs.
+                            try:
+                                adv_t = batch.batch["advantages"]
+                                resp_mask_t = batch.batch["response_mask"].to(adv_t.dtype)
+                                denom = resp_mask_t.sum(-1).clamp(min=1.0)
+                                per_row_adv = (adv_t * resp_mask_t).sum(-1) / denom
+                                adv_abs_mean = per_row_adv.abs().mean().item()
+                            except Exception:
+                                adv_abs_mean = 0.0
+                            batch.meta_info["adv_abs_mean"] = adv_abs_mean
+                            metrics["actor/adv_abs_mean"] = adv_abs_mean
+
+                            # WM coef group_scale: inject per-env R_max and
+                            # norm flag so dp_actor can build per-row coef from
+                            # ep group means. Step term is dropped — only
+                            # ep-level gap is used (coef = R_max - ep_mean).
+                            if self._wm_ep_rmax is not None:
+                                batch.meta_info["wm_ep_rmax"] = float(self._wm_ep_rmax)
+                                # wm_use_norm mirrors the algorithm's own norm:
+                                #   GiGPO mean_std_norm  → True  (coef divides by R_max)
+                                #   GiGPO mean_norm      → False (raw (R_max - mean))
+                                #   GRPO  norm_adv_by_std_in_grpo=True  → True
+                                #   GRPO  norm_adv_by_std_in_grpo=False → False
+                                if self.config.algorithm.adv_estimator == "gigpo":
+                                    wm_use_norm = (
+                                        self.config.algorithm.gigpo.mode
+                                        == "mean_std_norm"
+                                    )
+                                else:
+                                    wm_use_norm = bool(
+                                        self.config.algorithm.get(
+                                            "norm_adv_by_std_in_grpo", True
+                                        )
+                                    )
+                                batch.meta_info["wm_use_norm"] = bool(wm_use_norm)
+
+                            # WM coef adaptive_scale: precompute per-row coef
+                            # based on three branches (adv≠0 / all-correct / all-wrong).
+                            use_adaptive_scale = bool(self.config.actor_rollout_ref.actor.get('world_model_coef_adaptive_scale', False))
+                            if use_adaptive_scale and self._wm_ep_rmax is not None:
+                                rmax = float(self._wm_ep_rmax)
+                                # ep_mean: per-row episode group mean (already in batch from compute_advantage)
+                                ep_mean = batch.batch["wm_ep_group_mean"]  # (bs,)
+                                eps_tol = 1e-6
+                                is_all_correct = (ep_mean >= rmax - eps_tol)   # (bs,) bool
+                                is_all_wrong   = (ep_mean <= eps_tol)           # (bs,) bool
+                                has_rl_signal  = ~is_all_correct & ~is_all_wrong  # (bs,) bool
+
+                                # adv_scale: mean(|adv|) only over Branch 1 rows
+                                if has_rl_signal.any():
+                                    adv_t = batch.batch["advantages"]
+                                    resp_mask_t = batch.batch["response_mask"].to(adv_t.dtype)
+                                    denom_adv = resp_mask_t.sum(-1).clamp(min=1.0)
+                                    per_row_adv = (adv_t * resp_mask_t).sum(-1) / denom_adv
+                                    adaptive_adv_scale = per_row_adv[has_rl_signal].abs().mean().item()
+                                else:
+                                    adaptive_adv_scale = 0.0
+
+                                # Determine norm mode (reuse wm_use_norm already computed above)
+                                _wm_use_norm = batch.meta_info.get("wm_use_norm", False)
+
+                                # Assemble per_row_coef
+                                base_coef = float(self.config.actor_rollout_ref.actor.get('world_model_loss_coef', 1.0))
+                                wm_adaptive_coef = torch.zeros(ep_mean.shape[0], dtype=torch.float32)
+
+                                # Branch 1: has RL signal → base_coef * adv_scale
+                                wm_adaptive_coef[has_rl_signal] = base_coef * adaptive_adv_scale
+                                # Branch 2: all correct → 0 (already zero)
+                                # Branch 3: all wrong → base_coef * (1.0 if norm else R_max)
+                                if _wm_use_norm:
+                                    wm_adaptive_coef[is_all_wrong] = base_coef * 1.0
+                                else:
+                                    wm_adaptive_coef[is_all_wrong] = base_coef * rmax
+
+                                batch.batch["wm_adaptive_coef"] = wm_adaptive_coef.to(batch.batch["advantages"].device)
+                                batch.meta_info["wm_adaptive_scale_enabled"] = True
+                                metrics["actor/wm_adaptive_adv_scale"] = adaptive_adv_scale
+                                metrics["actor/wm_adaptive_n_rl_signal"] = int(has_rl_signal.sum().item())
+                                metrics["actor/wm_adaptive_n_all_correct"] = int(is_all_correct.sum().item())
+                                metrics["actor/wm_adaptive_n_all_wrong"] = int(is_all_wrong.sum().item())
+                                metrics["actor/wm_adaptive_coef_mean"] = wm_adaptive_coef.mean().item()
+
+                            # Rows whose reward-scale coefficient is exactly zero
+                            # contribute no WM loss. Strip their appended WM tokens
+                            # from actor forward as well, matching the entropy-filter
+                            # efficiency path. WM[0] stays attended to preserve the
+                            # action-last-token label under packed varlen logprob.
+                            zero_wm_coef_rows = None
+                            eps_tol = 1e-6
+                            if self._wm_ep_rmax is not None and "wm_ep_group_mean" in batch.batch:
+                                use_group_scale = bool(self.config.actor_rollout_ref.actor.get('world_model_coef_group_scale', False))
+                                if use_adaptive_scale and "wm_adaptive_coef" in batch.batch:
+                                    zero_wm_coef_rows = batch.batch["wm_adaptive_coef"] <= eps_tol
+                                elif use_group_scale:
+                                    ep_mean = batch.batch["wm_ep_group_mean"]
+                                    rmax = float(self._wm_ep_rmax)
+                                    zero_wm_coef_rows = ep_mean >= (rmax - eps_tol)
+
+                            saved_attn_for_actor = None
+                            if zero_wm_coef_rows is not None and zero_wm_coef_rows.any():
+                                zero_wm_coef_rows = zero_wm_coef_rows.to(device=batch.batch["attention_mask"].device, dtype=torch.bool)
+                                if "world_model_mask" in batch.batch:
+                                    batch.batch["world_model_mask"][zero_wm_coef_rows] = 0.0
+                                saved_attn_for_actor = _strip_wm_for_logprob(batch, strip_rows=zero_wm_coef_rows)
+                                metrics["wm_filter/reward_scale_zero_rows"] = int(zero_wm_coef_rows.sum().item())
+                                metrics["wm_filter/reward_scale_zero_ratio"] = float(zero_wm_coef_rows.float().mean().item())
+
+                            try:
+                                actor_output = self.actor_rollout_wg.update_actor(batch)
+                            finally:
+                                _restore_attention(batch, saved_attn_for_actor)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 

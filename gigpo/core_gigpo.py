@@ -141,6 +141,7 @@ def compute_gigpo_outcome_advantage(token_level_rewards: torch.Tensor,
                                    anchor_obs: np.array,
                                    index: np.array,
                                    traj_index: np.array,
+                                   episode_rewards: np.array = None,
                                    epsilon: float = 1e-6,
                                    step_advantage_w: float = 1.0,
                                    mode: str = "mean_norm",
@@ -156,19 +157,30 @@ def compute_gigpo_outcome_advantage(token_level_rewards: torch.Tensor,
         remove_std = True
     else:
         raise ValueError(f"Unknown mode: {mode}")
+    if episode_rewards is None:
+        raise ValueError(
+            "GiGPO WM group-scale requires true rollout episode_rewards. "
+            "Do not infer episode reward by summing per-step token_level_rewards."
+        )
     
     # Compute episode relative advantages (Eq. 3 in the paper).
-    episode_advantages = episode_norm_reward(token_level_rewards, response_mask, index, traj_index, epsilon, remove_std)
-    
+    # Also returns per-row traj-level episode group mean (for WM coef group_scale).
+    episode_advantages, ep_mean_vec = episode_norm_reward(
+        token_level_rewards, response_mask, index, traj_index, epsilon, remove_std,
+        episode_rewards=episode_rewards,
+    )
+
     # Anchor state grouping (Eq. 6 in the paper).
     step_group_uids = build_step_group(anchor_obs, index, enable_similarity, similarity_thresh)
 
     # Compute step relative advantages (Eq. 7 in the paper).
-    step_advantages = step_norm_reward(step_rewards, response_mask, step_group_uids, epsilon, remove_std)
+    step_advantages = step_norm_reward(
+        step_rewards, response_mask, step_group_uids, epsilon, remove_std
+    )
 
     # Compute joint advantages (Eq. 8 in the paper).
     scores = episode_advantages + step_advantage_w * step_advantages
-    return scores, scores
+    return scores, scores, ep_mean_vec
 
 
 def episode_norm_reward(token_level_rewards: torch.Tensor,
@@ -178,6 +190,7 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
                         epsilon: float = 1e-6,
                         remove_std: bool = True,
                         compute_mean_std_cross_steps: bool = True,
+                        episode_rewards: np.array = None,
                         ):
     """
     Compute episode-level advantage using mean-std normalization for GiGPO.
@@ -198,12 +211,19 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
         compute_mean_std_cross_steps: bool
             If True (more stable), the mean and std are computed across steps within one group. 
             If False (i.e., standard episode-level adv), the mean and std are computed across trajectories within one group.
+        episode_rewards: `(np.array)`
+            True per-trajectory episode rewards from rollout. When provided, this
+            is used only for the WM coef group-scale mean, because multi-turn
+            rows may already carry dense per-step scores and summing them across
+            a trajectory can exceed the environment R_max.
     
     Returns:
         advantages: `(torch.Tensor)`
             shape: (bs, response_length)
-        Returns: `(torch.Tensor)`
-            shape: (bs, response_length)
+        ep_mean_vec: `(torch.Tensor)`
+            shape: (bs,)  per-row traj-level episode group mean.
+            Always computed with dedup over (uid, traj_uid) so that each
+            trajectory contributes once. Used for WM coef group_scale.
     """
     response_length = token_level_rewards.shape[-1]
     scores = token_level_rewards.sum(dim=-1)
@@ -214,6 +234,29 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
     seen_pairs = set()
     with torch.no_grad():
         bsz = scores.shape[0]
+        # Separate traj-level aggregation for WM coef group_scale.
+        # Use rollout's true episode_rewards: each active row from the same
+        # trajectory carries the same env episode reward. Summing row scores is
+        # wrong for dense multi-turn rewards and can exceed the env R_max.
+        if episode_rewards is None:
+            raise ValueError(
+                "episode_rewards is required for GiGPO WM group-scale mean; "
+                "summing per-row token_level_rewards is incorrect."
+            )
+        episode_rewards = np.asarray(episode_rewards)
+        assert len(episode_rewards) == bsz, (
+            f"episode_rewards length {len(episode_rewards)} != batch size {bsz}"
+        )
+        trajkey2score = {}
+        for i in range(bsz):
+            key = (index[i], traj_index[i])
+            if key not in trajkey2score:
+                trajkey2score[key] = float(np.asarray(episode_rewards[i]).squeeze())
+        # Group traj totals by uid.
+        id2score_traj = defaultdict(list)
+        for (uid, _tuid), tscore in trajkey2score.items():
+            id2score_traj[uid].append(tscore)
+
         for i in range(bsz):
             if (index[i], traj_index[i]) in seen_pairs:
                 continue
@@ -230,6 +273,15 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
                 id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
+        # Traj-level mean for WM coef.
+        id2mean_traj = {}
+        for idx, tscores in id2score_traj.items():
+            t = torch.tensor(tscores, dtype=scores.dtype)
+            id2mean_traj[idx] = torch.mean(t) if t.numel() > 0 else torch.tensor(0.0)
+        # Per-row traj-level ep group mean.
+        ep_mean_vec = torch.zeros(bsz, dtype=scores.dtype)
+        for i in range(bsz):
+            ep_mean_vec[i] = id2mean_traj[index[i]]
         for i in range(bsz):
             if remove_std:
                 scores[i] = scores[i] - id2mean[index[i]]
@@ -237,7 +289,7 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
                 scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
         episode_advantages = scores.unsqueeze(-1).tile([1, response_length]) * response_mask
 
-    return episode_advantages
+    return episode_advantages, ep_mean_vec
 
 
 def build_step_group(anchor_obs: np.array, index: np.array, enable_similarity: bool = False, similarity_thresh: float = 0.95, summarize: bool = False):
@@ -348,8 +400,6 @@ def step_norm_reward(step_rewards: torch.Tensor,
     Returns:
         advantages: `(torch.Tensor)`
             shape: (bs, response_length)
-        Returns: `(torch.Tensor)`
-            shape: (bs, response_length)
     """
     response_length = response_mask.shape[-1]
     scores = step_rewards.clone()
@@ -380,6 +430,5 @@ def step_norm_reward(step_rewards: torch.Tensor,
             else:
                 scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
         step_advantages = scores.unsqueeze(-1).tile([1, response_length]) * response_mask
-    
-    return step_advantages
 
+    return step_advantages

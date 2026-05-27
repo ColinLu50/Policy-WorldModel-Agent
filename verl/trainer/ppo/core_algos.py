@@ -140,6 +140,9 @@ def compute_grpo_outcome_advantage(
             shape is (bs, response_length)
         Returns: `(torch.Tensor)`
             shape is (bs, response_length)
+        ep_mean_vec: `(torch.Tensor)`
+            shape is (bs,)  per-row episode group mean (id2mean[index[i]]);
+            used for WM coef group_scale.
     """
     scores = token_level_rewards.sum(dim=-1)
 
@@ -157,13 +160,18 @@ def compute_grpo_outcome_advantage(
                 seen_pairs.add((index[i], traj_index[i]))
         for idx in id2score:
             if len(id2score[idx]) == 1:
-                id2mean[idx] = torch.tensor(0.0)
+                id2mean[idx] = scores.new_tensor(0.0)
                 id2std[idx] = torch.tensor(1.0)
             elif len(id2score[idx]) > 1:
                 id2mean[idx] = torch.mean(torch.tensor(id2score[idx]))
                 id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
+        # Per-row ep group mean (GRPO has 1 row per traj so this is
+        # trivially traj-level; kept for API symmetry with GiGPO).
+        ep_mean_vec = torch.zeros(bsz, dtype=scores.dtype)
+        for i in range(bsz):
+            ep_mean_vec[i] = id2mean[index[i]]
         for i in range(bsz):
             if norm_adv_by_std_in_grpo:
                 scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
@@ -171,7 +179,7 @@ def compute_grpo_outcome_advantage(
                 scores[i] = scores[i] - id2mean[index[i]]
         scores = scores.unsqueeze(-1) * response_mask
 
-    return scores, scores
+    return scores, scores, ep_mean_vec
 
 
 def compute_grpo_passk_outcome_advantage(
@@ -296,8 +304,11 @@ def compute_rloo_outcome_advantage(token_level_rewards: torch.Tensor, response_m
             shape: (bs, response_length)
         Returns: `(torch.Tensor)`
             shape: (bs, response_length)
+        ep_mean_vec: `(torch.Tensor)`
+            shape: (bs,) per-row prompt group mean reward, used by WM coef group_scale.
     """
     scores = token_level_rewards.sum(dim=-1)
+    group_means = torch.zeros_like(scores)
 
     id2score = defaultdict(list)
     id2mean = {}
@@ -314,16 +325,18 @@ def compute_rloo_outcome_advantage(token_level_rewards: torch.Tensor, response_m
             if len(id2score[idx]) == 1:
                 id2mean[idx] = torch.tensor(0.0)
             elif len(id2score[idx]) > 1:
-                id2mean[idx] = torch.mean(torch.tensor(id2score[idx]))
+                id2mean[idx] = torch.stack(id2score[idx]).mean()
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
+        for i in range(bsz):
+            group_means[i] = id2mean[index[i]]
         for i in range(bsz):
             response_num = len(id2score[index[i]])
             if response_num > 1:
                 scores[i] = scores[i] * response_num / (response_num - 1) - id2mean[index[i]] * response_num / (response_num - 1)
         scores = scores.unsqueeze(-1) * response_mask
 
-    return scores, scores
+    return scores, scores, group_means
 
 
 def compute_reinforce_plus_plus_outcome_advantage(token_level_rewards: torch.Tensor, response_mask: torch.Tensor, gamma: torch.Tensor):
@@ -712,3 +725,142 @@ def compute_pf_ppo_reweight_data(
     resampled_data.meta_info = resampled_meta_info
 
     return resampled_data
+
+
+def compute_world_model_loss(
+    full_log_prob: torch.Tensor,  # (batch_size, seqlen)
+    world_model_mask: torch.Tensor,  # (batch_size, seqlen)
+    loss_agg_mode: str = "token-mean",
+    margin_prob: float = 0.0,
+    keep_ratio: float = 0.0,
+    loss_type: str = "ce",
+    margin_mean_fix: bool = True,
+    per_row_coef: torch.Tensor = None,
+) -> torch.Tensor:
+    """
+    Compute world model loss on observation tokens using full-sequence log probs.
+
+    full_log_prob[t] = log P(input_ids[t+1] | context up to t), so it's already
+    shifted. world_model_mask marks obs tokens at their actual positions. We shift
+    the mask by 1 to align: predicting token at position t+1 uses log_prob at position t,
+    so we want mask[t+1]=1 → use shift_mask[t]=mask[t+1].
+
+    Three CE-family modes (priority: keep_ratio > margin_prob > vanilla),
+    plus an independent ``loss_type="mae"`` override (V14):
+
+    1. Vanilla CE (default):  L_i = -log(p_i)
+       All params at 0.
+
+    2. Margin CE:  L_i = max(0, -log(p_i) - tau)  where tau = -log(margin_prob)
+       Hard cutoff: if p_i > margin_prob, loss is 0.
+       Set margin_prob > 0 (e.g., 0.2).
+
+    3. Top-K (keep_ratio):  Only compute CE on the top keep_ratio fraction of obs tokens
+       ranked by model probability (highest prob = most predictable).
+       Drops the hardest tokens (likely random/unpredictable).
+       Set keep_ratio > 0 (e.g., 0.5 = keep top 50%).
+
+    V14 — Clipped MAE (``loss_type="mae" + margin_prob > 0``):
+       L_i = (1 - p_i) * I[p_i <= margin_prob]
+       Tokens with p_i > threshold get loss = 0. Takes priority over
+       keep_ratio / margin CE when active.
+       Rationale: `1 - p` is bounded in [0, 1], avoiding the `-log p` blow-up on
+       fundamentally-unpredictable noise tokens (WebShop ASIN / prices) that
+       caused V12 / V12.1 to crash.
+
+    V16 — Plain MAE (``loss_type="mae" + margin_prob == 0``):
+       L_i = 1 - p_i   on every obs token (no margin clip, no active gate).
+       Intended to be paired with an external step-based coef decay (linear
+       schedule) so that the WM regularizer automatically vanishes by end of
+       training — the hard cutoff of V14 is replaced by a soft time-based
+       fade. ``margin_mean_fix`` has no effect here (no clip → full mask).
+
+    margin_mean_fix (V10 feature, toggleable):
+      Applies to both Margin CE (branch 2) and Clipped MAE (V14). When True
+      (default), tokens that are clipped to 0 by the margin threshold are ALSO
+      removed from the token-mean denominator — so the mean is taken only over
+      "actually-supervised" tokens. When False, clipped tokens contribute 0 to
+      numerator but still inflate the denominator → WM loss magnitude is
+      diluted as training progresses (original pre-WMv10 behavior, equivalent
+      to the old ``denom_mode="all_obs"``).
+
+      Note: keep_ratio does NOT use this flag (it has its own weighting
+      semantics; flipping mean-fix there would change loss definition).
+
+    Args:
+        full_log_prob: per-token log probs for the full sequence (prompt + response)
+        world_model_mask: mask marking observation tokens (1=obs, 0=other)
+        loss_agg_mode: loss aggregation mode
+        margin_prob: probability threshold (0.0~1.0). 0.0 = disabled.
+        keep_ratio: fraction of obs tokens to keep (by highest prob). 0.0 = disabled.
+        loss_type: "ce" (default, original CE-family) or "mae" (V14 clipped MAE).
+        margin_mean_fix: if True (default), clipped tokens excluded from the
+            mean denominator in Margin CE and MAE branches (WMv10 fix); if
+            False, denominator remains the full obs mask.
+        per_row_coef: optional per-row coefficient tensor of shape (bs,). When
+            provided, each row's loss_mat is multiplied by the (detached)
+            coefficient before aggregation. Used by WM coef group_scale to
+            apply per-sample scaling by group reward gap (bad groups → large
+            coef, good groups → small coef). Detached so the coef does not
+            receive gradient.
+
+    Returns:
+        world_model_loss: scalar loss value
+    """
+    # full_log_prob[t] predicts input_ids[t+1], so shift mask accordingly
+    shift_log_prob = full_log_prob[:, :-1]  # (bs, seqlen-1)
+    shift_mask = world_model_mask[:, 1:]     # (bs, seqlen-1)
+
+    neg_log_prob = -shift_log_prob
+
+    if loss_type == "mae" and margin_prob > 0:
+        # V14: Clipped MAE. L_i = (1 - p_i) * I[p_i <= margin_prob]
+        # active mask is detached so I[·] does not reverse-prop through the
+        # threshold; gradient flows only via (1 - p).
+        shift_prob = shift_log_prob.exp()
+        active = (shift_prob.detach() <= margin_prob).to(shift_prob.dtype)
+        loss_mat = (1.0 - shift_prob) * active
+        if margin_mean_fix:
+            # Mean over active tokens only (avoids dilution by zeros).
+            shift_mask = shift_mask * active
+    elif loss_type == "mae":
+        # V16: Plain MAE. L_i = 1 - p_i on every obs token, no margin clip.
+        # Designed to be used with an external step-based linear decay on the
+        # WM coef so that the regularizer fades out by end of training.
+        shift_prob = shift_log_prob.exp()
+        loss_mat = 1.0 - shift_prob
+    elif keep_ratio > 0:
+        # Top-K by prob: only keep the highest-prob obs tokens
+        # Set low-prob (hard/random) tokens' mask to 0
+        valid_log_probs = shift_log_prob * shift_mask + (-1e9) * (1 - shift_mask)  # mask out non-obs
+        flat_lp = valid_log_probs.reshape(-1)
+        flat_mask = shift_mask.reshape(-1)
+        num_valid = flat_mask.sum().int().item()
+        if num_valid > 0:
+            k = max(1, int(num_valid * keep_ratio))
+            # topk on log_prob (highest prob = easiest tokens)
+            _, topk_indices = flat_lp.topk(k)
+            topk_mask = torch.zeros_like(flat_mask)
+            topk_mask[topk_indices] = 1.0
+            shift_mask = topk_mask.reshape(shift_mask.shape)
+        loss_mat = neg_log_prob
+    elif margin_prob > 0:
+        # Margin CE: max(0, -log(p) - tau)
+        tau = -torch.log(torch.tensor(margin_prob, dtype=full_log_prob.dtype, device=full_log_prob.device))
+        loss_mat = torch.clamp(neg_log_prob - tau, min=0.0)
+        if margin_mean_fix:
+            # Exclude clipped tokens from mean: they are unpredictable (latent
+            # variables). WMv10 fix — without this, clipped tokens dilute the
+            # denominator and the scaled WM loss magnitude shrinks spuriously.
+            margin_active = (loss_mat > 0).float()
+            shift_mask = shift_mask * margin_active
+    else:
+        # Vanilla CE
+        loss_mat = neg_log_prob
+
+    # Per-sample coef scaling (detached, no grad through coef).
+    # Shape: (bs,) → broadcast to (bs, seqlen-1) before agg.
+    if per_row_coef is not None:
+        loss_mat = loss_mat * per_row_coef.detach().to(loss_mat.dtype).unsqueeze(-1)
+
+    return agg_loss(loss_mat=loss_mat, loss_mask=shift_mask, loss_agg_mode=loss_agg_mode)

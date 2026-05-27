@@ -69,10 +69,19 @@ def _compute_response_info(batch: DataProto) -> Dict[str, Any]:
     prompt_length = prompt_mask.sum(-1).float()
     response_length = response_mask.sum(-1).float()  # (batch_size,)
 
+    # When WM loss is enabled, response includes appended obs tokens.
+    # Compute action-only length by subtracting obs tokens.
+    if "wm_obs_mask_resp" in batch.batch:
+        wm_obs_len = batch.batch["wm_obs_mask_resp"].sum(-1).float()  # (batch_size,)
+        action_length = response_length - wm_obs_len
+    else:
+        action_length = response_length
+
     return dict(
         response_mask=response_mask,
         prompt_length=prompt_length,
         response_length=response_length,
+        action_length=action_length,
     )
 
 
@@ -115,6 +124,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> Dict[str,
     response_info = _compute_response_info(batch)
     prompt_length = response_info["prompt_length"]
     response_length = response_info["response_length"]
+    action_length = response_info["action_length"]
 
     valid_adv = torch.masked_select(advantages, response_mask)
     valid_returns = torch.masked_select(returns, response_mask)
@@ -155,11 +165,19 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> Dict[str,
             if use_critic
             else {}
         ),
-        # response length
-        "response_length/mean": torch.mean(response_length).detach().item(),
-        "response_length/max": torch.max(response_length).detach().item(),
-        "response_length/min": torch.min(response_length).detach().item(),
-        "response_length/clip_ratio": torch.mean(torch.eq(response_length, max_response_length).float()).detach().item(),
+        # response length (action only, excludes appended obs from WM loss)
+        "response_length/mean": torch.mean(action_length).detach().item(),
+        "response_length/max": torch.max(action_length).detach().item(),
+        "response_length/min": torch.min(action_length).detach().item(),
+        "response_length/clip_ratio": torch.mean(torch.eq(action_length, max_response_length).float()).detach().item(),
+        **(
+            {
+                "response_length/total_mean": torch.mean(response_length).detach().item(),
+                "response_length/wm_obs_mean": torch.mean(response_length - action_length).detach().item(),
+            }
+            if "wm_obs_mask_resp" in batch.batch
+            else {}
+        ),
         # prompt length
         "prompt_length/mean": torch.mean(prompt_length).detach().item(),
         "prompt_length/max": torch.max(prompt_length).detach().item(),

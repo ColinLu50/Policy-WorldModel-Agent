@@ -274,6 +274,9 @@ trainer:
   resume_from_path: null
   val_before_train: True
   val_only: False
+  val_seeds: null  # null=single seed, list like [0,1,2] for multi-seed validation
+  val_summary_path: null  # optional text file path for validation seed metrics and mean/std summary
+  val_ckpt_step: null  # when val_only=True, load checkpoints/.../global_step_${val_ckpt_step} instead of latest
   test_freq: -1
   critic_warmup: 0
   default_hdfs_dir: null
@@ -301,6 +304,7 @@ env:
     n: 1 # the group number of envs (for GRPO and GiGPO).
   alfworld:
     eval_dataset: eval_in_distribution
+    eval_datasets: null  # optional list, e.g. [eval_in_distribution, eval_out_of_distribution] for split validation
   search:
     log_requests: false
     search_url: "http://127.0.0.1:8000/retrieve" # also support multiple urls: ["http://127.0.0.1:8000/retrieve", "http://127.0.0.1:8001/retrieve"]

@@ -76,10 +76,14 @@ class AlfworldWorker:
         infos['observation_text'] = obs
         return obs, infos
     
+    def reseed(self, seed):
+        """Re-seed the environment for a new evaluation run"""
+        self.env.seed(seed)
+
     def getobs(self):
         """Get current observation image"""
         image = get_obs_image(self.env)
-        image = image.cpu()  
+        image = image.cpu()
         return image
 
 class AlfworldEnvs(gym.Env):
@@ -106,6 +110,13 @@ class AlfworldEnvs(gym.Env):
             self.workers.append(worker)
 
         self.prev_admissible_commands = [None for _ in range(self.num_processes)]
+
+    def reseed(self, seed):
+        """Re-seed all workers for a new evaluation run"""
+        futures = []
+        for i, worker in enumerate(self.workers):
+            futures.append(worker.reseed.remote(seed + (i // self.group_n)))
+        ray.get(futures)
 
     def step(self, actions):
         assert len(actions) == self.num_processes, \

@@ -98,7 +98,14 @@ class SimpleMemory(BaseMemory):
             valid_lengths.append(valid_len)
 
         return memory_contexts, valid_lengths
-    
+
+    def fetch_raw(self, history_length: int) -> List[List[dict]]:
+        """Return raw history records (list of dicts) per env, for segment-based tokenization."""
+        result = []
+        for env_idx in range(self.batch_size):
+            result.append(self._data[env_idx][-history_length:])
+        return result
+
 
 class SearchMemory(BaseMemory):
     """

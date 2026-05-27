@@ -79,6 +79,11 @@ class WebshopWorker:
     def get_goals(self):
         """Get environment goals"""
         return self.env.server.goals
+
+    def reseed(self, seed):
+        """Recreate the environment with a new seed."""
+        self.env.close()
+        self._build_env(seed)
     
     def close(self):
         """Close the environment"""
@@ -105,6 +110,8 @@ class WebshopMultiProcessEnv:
         is_train: bool = True,
         env_kwargs: dict = None,
     ) -> None:
+        super().__init__()
+
         # Initialize Ray if not already initialized
         if not ray.is_initialized():
             ray.init()
@@ -115,6 +122,7 @@ class WebshopMultiProcessEnv:
         self.is_train = is_train
         if not is_train: assert group_n == 1
 
+        self.seed = seed
         self._rng = np.random.RandomState(seed)
 
         self._env_kwargs = env_kwargs if env_kwargs is not None else {'observation_mode': 'text', 'num_products': None}
@@ -145,8 +153,18 @@ class WebshopMultiProcessEnv:
             self.goal_idxs = range(500)
         else:
             self.goal_idxs = range(500, len(goals))
+        self.dropped_goal_idxs = set()
             
         print(self.goal_idxs)
+
+    def reseed(self, seed):
+        """Re-seed validation sampling and worker environments."""
+        self.seed = seed
+        self._rng = np.random.RandomState(seed)
+        futures = []
+        for i, worker in enumerate(self._workers):
+            futures.append(worker.reseed.remote(seed + (i // self.group_n)))
+        ray.get(futures)
 
     # ------------------------------------------------------------------
     # Base API ----------------------------------------------------------
@@ -176,7 +194,13 @@ class WebshopMultiProcessEnv:
         return obs_list, reward_list, done_list, info_list
 
     def reset(self):
-        idx = self._rng.choice(self.goal_idxs, size=self.env_num, replace=False)
+        active_goal_idxs = np.array([i for i in self.goal_idxs if i not in self.dropped_goal_idxs], dtype=np.int64)
+        if len(active_goal_idxs) < self.env_num:
+            raise RuntimeError(
+                f"WebShop active goal pool too small: {len(active_goal_idxs)} active goals, "
+                f"need env_num={self.env_num}. Dropped={len(self.dropped_goal_idxs)}."
+            )
+        idx = self._rng.choice(active_goal_idxs, size=self.env_num, replace=False)
         idx = np.repeat(idx, self.group_n).tolist()
 
         # Send reset commands to all workers
@@ -188,11 +212,19 @@ class WebshopMultiProcessEnv:
         # Collect results
         results = ray.get(futures)
         obs_list, info_list = [], []
-        for obs, info in results:
+        for goal_idx, (obs, info) in zip(idx, results):
+            info["goal_idx"] = int(goal_idx)
             obs_list.append(obs)
             info_list.append(info)
 
         return obs_list, info_list
+
+    def drop_goal_idxs(self, goal_idxs: list[int]):
+        """Remove mastered train goals from future reset sampling."""
+        if not self.is_train:
+            return
+        self.dropped_goal_idxs.update(int(i) for i in goal_idxs)
+        print(f"[WebShop Sampler] dropped={len(self.dropped_goal_idxs)} active={len(self.goal_idxs) - len(self.dropped_goal_idxs)}")
 
     # ------------------------------------------------------------------
     # Convenience helpers ----------------------------------------------
