@@ -13,4 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from agent_system.environments.env_manager import EnvironmentManagerBase, make_envs
+def __getattr__(name):
+    """Lazy import for Ray workers that run in lightweight env-specific conda envs."""
+    if name in ("EnvironmentManagerBase", "make_envs"):
+        from agent_system.environments.env_manager import EnvironmentManagerBase, make_envs
+
+        globals()["EnvironmentManagerBase"] = EnvironmentManagerBase
+        globals()["make_envs"] = make_envs
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

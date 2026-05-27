@@ -1,0 +1,108 @@
+FROM mirrors.tencent.com/baijionglin/llm:v1.0
+
+SHELL ["/bin/bash", "-lc"]
+
+# This Dockerfile folds the old v1/v2/v3 internal image chain into one build:
+#   v1: base verl-agent runtime
+#   v2: WebShop conda environment
+#   v3: Search-R1 retriever runtime and retriever conda environment
+
+ARG PYTHON_WEBSHOP=3.10.19
+ARG TORCH_VERSION=2.6.0
+ARG RAY_VERSION=2.53.0
+
+RUN conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main || true \
+ && conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r || true \
+ && conda config --set remote_max_retries 10 \
+ && conda config --set remote_connect_timeout_secs 60 \
+ && conda config --set remote_read_timeout_secs 300
+
+# Base verl-agent dependencies. Keep flash-attn separate because it needs
+# --no-build-isolation with the CUDA/PyTorch stack already present.
+# Use the docker-specific requirements list (mirrors the legacy v1 image's
+# new_requirments.txt) so we do not pick up dev-only pins from the repo root.
+COPY docker/verl-agent-v3-requirements.txt /tmp/verl-agent-requirements.txt
+RUN grep -v -E "^(flash-attn|ray\[default\])" /tmp/verl-agent-requirements.txt > /tmp/requirements_filtered.txt \
+ && pip3 install -r /tmp/requirements_filtered.txt \
+ && pip3 install "ray[default]==${RAY_VERSION}" \
+ && pip3 install \
+      gymnasium==0.29.1 \
+      stable-baselines3==2.6.0 \
+      alfworld \
+      nvitop \
+ && pip3 install flash-attn --no-build-isolation --no-cache-dir \
+ && rm -f /tmp/requirements_filtered.txt /tmp/verl-agent-requirements.txt
+
+RUN alfworld-download -f
+
+# WebShop worker environment. WebShop Ray workers should run with
+# +env.resources_per_worker.runtime_env.conda=verl-agent-webshop.
+RUN conda create -n verl-agent-webshop "python==${PYTHON_WEBSHOP}" -y
+
+RUN conda run -n verl-agent-webshop pip install \
+      beautifulsoup4==4.11.1 \
+      cleantext==1.1.4 \
+      env==0.1.0 \
+      Flask==2.1.2 \
+      gdown \
+      gradio==4.26.0 \
+      gym==0.24.0 \
+      numpy==1.26.4 \
+      pandas==2.2.3 \
+      pyserini==0.17.0 \
+      pytest==8.3.5 \
+      PyYAML==6.0.2 \
+      rank_bm25==0.2.2 \
+      requests==2.27.1 \
+      requests_mock \
+      rich==12.4.4 \
+      scikit_learn \
+      selenium==4.2.0 \
+      spacy==3.7.2 \
+      thefuzz==0.19.0 \
+      tqdm==4.64.0 \
+      pydantic==2.10.6 \
+      Werkzeug==2.1.0 \
+ && conda run -n verl-agent-webshop pip install "torch==${TORCH_VERSION}" \
+ && conda run -n verl-agent-webshop pip install "ray==${RAY_VERSION}"
+
+RUN conda install -n verl-agent-webshop mkl -y \
+ && conda install -n verl-agent-webshop -c conda-forge faiss-cpu -y \
+ && conda install -n verl-agent-webshop -c conda-forge openjdk=11 -y
+
+RUN conda run -n verl-agent-webshop pip install \
+      https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.7.1/en_core_web_lg-3.7.1.tar.gz \
+      https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.1/en_core_web_sm-3.7.1.tar.gz
+
+# Search-R1 / Search QA retriever runtime package in the base env.
+COPY agent_system/environments/env_package/search/third_party /opt/retriever/third_party
+RUN cd /opt/retriever/third_party \
+ && pip3 install -e . \
+ && pip3 install gym==0.26.2
+
+# Dedicated retrieval server environment.
+RUN conda create -n retriever python=3.10 -y \
+ && conda install -n retriever numpy==1.26.4 -y \
+ && conda run -n retriever pip install \
+      torch==2.6.0 \
+      torchvision==0.21.0 \
+      torchaudio==2.6.0 \
+      --index-url https://download.pytorch.org/whl/cu124 \
+ && conda run -n retriever pip install \
+      transformers \
+      datasets \
+      pyserini \
+      huggingface_hub \
+      uvicorn \
+      fastapi
+
+RUN for attempt in 1 2 3 4 5; do \
+      conda install -n retriever faiss-gpu==1.8.0 -c pytorch -c nvidia -y && break; \
+      if [ "$attempt" = "5" ]; then exit 1; fi; \
+      conda clean --tarballs -y; \
+      sleep 20; \
+    done
+
+RUN conda run -n verl-agent-webshop python --version \
+ && conda run -n verl-agent-webshop python -c "import ray; print('webshop ray', ray.__version__)" \
+ && conda run -n retriever python -c "import torch, faiss, fastapi, uvicorn; print('retriever torch', torch.__version__); print('faiss', faiss.__version__)"

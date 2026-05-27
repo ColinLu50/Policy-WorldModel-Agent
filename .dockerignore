@@ -1,0 +1,81 @@
+# .dockerignore for docker/Dockerfile.verl-agent-v3 (and other Dockerfiles
+# under docker/). The Dockerfile only needs:
+#   - docker/verl-agent-v3-requirements.txt
+#   - agent_system/environments/env_package/search/third_party/
+# Everything else can be safely excluded from the build context to keep it
+# small and fast.
+
+# --- VCS / IDE ---------------------------------------------------------------
+.git
+.github
+.gitignore
+.gitattributes
+.vscode
+.idea
+
+# --- Python build / cache ----------------------------------------------------
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+**/*.so
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.cache
+**/*.egg-info
+**/*.egg
+**/.eggs
+**/build
+**/dist
+**/develop-eggs
+**/downloads
+**/sdist
+**/wheels
+
+# --- Virtualenvs -------------------------------------------------------------
+.venv
+venv
+ENV
+env
+
+# --- Notebooks / docs build --------------------------------------------------
+**/.ipynb_checkpoints
+docs/_build
+**/_build
+
+# --- Training / experiment outputs (can be huge) -----------------------------
+**/outputs
+**/checkpoints
+**/wandb
+**/runs
+**/logs
+**/log
+**/*.ckpt
+**/*.pt
+**/*.pth
+**/*.bin
+**/*.safetensors
+**/*.tar
+**/*.tar.gz
+**/*.zip
+**/*.parquet
+**/*.arrow
+
+# --- Datasets / model caches -------------------------------------------------
+datasets
+dataset
+data
+.tmp
+**/wget-log
+
+# --- Logs / scratch ----------------------------------------------------------
+**/*.log
+**/*.out
+**/*.swp
+**/.DS_Store
+
+# --- Docker & docs (the Dockerfile copies its own files explicitly) ----------
+# Don't ignore docker/ entirely because the Dockerfile COPYs from it.
+# Don't ignore agent_system/ entirely because of search/third_party.
+# Just exclude any nested egg-info that may linger from local pip install -e.
+agent_system/environments/env_package/search/third_party/skyrl_gym.egg-info

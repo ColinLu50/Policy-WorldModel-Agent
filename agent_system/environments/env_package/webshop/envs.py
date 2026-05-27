@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import ray
-import gym
 import numpy as np
 
 # -----------------------------------------------------------------------------
@@ -27,13 +26,19 @@ class WebshopWorker:
     """
     
     def __init__(self, seed, env_kwargs):
+        self.env_kwargs = dict(env_kwargs)
+        self._build_env(seed)
+
+    def _build_env(self, seed):
         # Lazy import avoids CUDA initialisation issues
         import sys
         import os
+        import gym
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), 'webshop'))
         sys.path.append(project_root)
         from web_agent_site.envs import WebAgentTextEnv  # noqa: WPS433 (runtime import)
         
+        env_kwargs = dict(self.env_kwargs)
         env_kwargs['seed'] = seed
         self.env = gym.make('WebAgentTextEnv-v0', **env_kwargs)
     
@@ -84,7 +89,7 @@ class WebshopWorker:
 # Vectorised Ray environment --------------------------------------------------
 # -----------------------------------------------------------------------------
 
-class WebshopMultiProcessEnv(gym.Env):
+class WebshopMultiProcessEnv:
     """A vectorised, Ray-based wrapper around *WebAgentTextEnv*.
 
     ``info`` dictionaries returned by :py:meth:`step` **and** :py:meth:`reset`
@@ -100,8 +105,6 @@ class WebshopMultiProcessEnv(gym.Env):
         is_train: bool = True,
         env_kwargs: dict = None,
     ) -> None:
-        super().__init__()
-
         # Initialize Ray if not already initialized
         if not ray.is_initialized():
             ray.init()

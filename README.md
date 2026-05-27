@@ -79,6 +79,7 @@ Unlike prior approaches that simply concatenate full interaction histories, `ver
 - [Results](#results)  
 - [Installation](#installation)  
   - [Install veRL](#install-verl)  
+  - [Docker Images](#docker-images)
   - [Install Supported Environments](#install-supported-environments)  
     - [1. ALFWorld](#1-alfworld)  
     - [2. WebShop](#2-webshop)
@@ -233,6 +234,53 @@ pip3 install flash-attn==2.7.4.post1 --no-build-isolation --no-cache-dir
 pip install -e .
 ```
 
+## Docker Images
+The recommended Docker entrypoint is a single self-contained v3 Dockerfile in this repo:
+
+```bash
+cd /path/to/verl-agent
+docker build -f docker/Dockerfile.verl-agent-v3 -t mirrors.tencent.com/ninnglu/verl-agent:v3.0 .
+```
+
+This image includes:
+- the base `verl-agent` runtime;
+- the dedicated `verl-agent-webshop` conda environment for WebShop Ray workers;
+- the dedicated `retriever` conda environment for Search-R1 / Search QA retrieval.
+
+The old internal Docker setup was organized as a three-stage image chain:
+
+| Version | Docker directory | Image role |
+| - | - | - |
+| v1 | `/home/dockers/verl-agent` | Base `verl-agent` runtime, including veRL dependencies, ALFWorld dependencies, flash-attn, and ALFWorld data download. |
+| v2 | `/home/dockers/verl-agent-webshop` | Extends v1 with the `verl-agent-webshop` conda environment and WebShop dependencies. |
+| v3 | `/home/dockers/retriever` | Extends v2 with Search-R1 retriever runtime support and a separate `retriever` conda environment. |
+
+If you still need to rebuild the old chained images, build v1 from its own directory:
+```bash
+cd /home/dockers/verl-agent
+docker build -t mirrors.tencent.com/ninnglu/verl-agent:v1.0 .
+```
+
+Build v2 after v1 is available:
+```bash
+cd /home/dockers/verl-agent-webshop
+docker build -t mirrors.tencent.com/ninnglu/verl-agent:v2.1 .
+```
+
+Build v3 from `/home/dockers` because the Dockerfile copies `retriever/third_party`:
+```bash
+cd /home/dockers
+docker build -f retriever/Dockerfile -t mirrors.tencent.com/ninnglu/verl-agent:v3.0 .
+```
+
+If you already have the v1 image and only need to patch an existing machine instead of rebuilding images, the helper scripts mirror the Dockerfile steps:
+```bash
+bash /home/dockers/verl-agent-webshop/install_webshop.sh
+bash /home/dockers/retriever/install_v3.sh
+```
+
+Use v2 for WebShop-only experiments. Use v3 for Search-R1 / Search QA experiments because it includes both the WebShop runtime from v2 and the retriever service dependencies.
+
 ## Install Supported Environments
 > ⚠️ **Important:** 
 To run an agent in any of these environments, you must first install and configure the corresponding environment. We strongly recommend installing ***each environment in its own dedicated conda environment*** to avoid potential package version conflicts.
@@ -285,6 +333,12 @@ pip3 install vllm==0.8.2
 # weasel 0.3.4 requires typer<0.10.0,>=0.3.0, but you have typer 0.15.2 which is incompatible.
 ```
 The warnings can be safely ignored.
+
+When launching WebShop training from the main `verl-agent` environment, run the WebShop Ray environment workers in the dedicated conda environment:
+```bash
++env.resources_per_worker.runtime_env.conda=verl-agent-webshop
+```
+For example, [examples/grpo_trainer/run_webshop.sh](./examples/grpo_trainer/run_webshop.sh) already includes this override.
 
 ---
 

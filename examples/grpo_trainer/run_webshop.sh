@@ -55,6 +55,7 @@ python3 -m verl.trainer.main_ppo \
     env.max_steps=15 \
     env.rollout.n=$group_size \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
+    +env.resources_per_worker.runtime_env.conda=verl-agent-webshop \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
     trainer.project_name='verl_agent_webshop' \
