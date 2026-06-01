@@ -62,7 +62,7 @@ python3 -m verl.trainer.main_ppo \
     env.history_length=4 \
     env.search.search_url='http://127.0.0.1:8000/retrieve' \
     trainer.critic_warmup=0 \
-    trainer.logger=['console','wandb'] \
+    trainer.logger=['console'] \
     trainer.project_name='verl_agent_search' \
     trainer.experiment_name='gigpo_sim0.9_qwen2.5_7b_instruct' \
     trainer.n_gpus_per_node=8 \

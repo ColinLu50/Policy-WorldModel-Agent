@@ -1,12 +1,11 @@
-#!/usr/bin/env bash
 set -x
 ENGINE=${1:-vllm}
 ulimit -u 65536
 
 
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
-PROJECT_NAME="verl_agent_webshop_qwen2.5_1.5b_GRPO"
-EXPERIMENT_NAME="grpo_std_WM_ce_coef1.0"
+PROJECT_NAME="verl_agent_webshop_qwen2.5_7b_GRPO"
+EXPERIMENT_NAME="grpo_std_WMv18_clipped0.2_MAE_coef1.0_entropyfilter${WM_ENTROPY_FILTER_RATIO:-0.5}_groupscale_fixmean"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -31,7 +30,7 @@ group_size=8
 
 DATA_HOME=./datasets
 MODEL_HUB=${MODEL_HUB:-$HOME/models}
-MODEL_PATH=$MODEL_HUB/Qwen2.5-1.5B-Instruct
+MODEL_PATH=$MODEL_HUB/Qwen2.5-7B-Instruct
 
 # We only use data preparation to indicate the modality and the data size.
 python3 -m examples.data_preprocess.prepare \
@@ -41,8 +40,12 @@ python3 -m examples.data_preprocess.prepare \
     --local_dir $DATA_HOME/data/verl-agent/
 
 
-# Vanilla WM loss: CE on observation tokens, fixed coefficient 1.0.
-CUDA_VISIBLE_DEVICES=0,1 python3 -m verl.trainer.main_ppo \
+# WMv14 + group-scaled clipped MAE:
+#   - Clipped MAE: per-token loss = (1 - p) * I[p <= margin_prob]
+#     (world_model_loss_type=mae + margin_prob=0.2; margin_mean_fix=False)
+#   - world_model_coef_group_scale=True scales the WM coefficient by group.
+#   - base coef = 1.0
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7} python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=$DATA_HOME/data/verl-agent/text/train.parquet \
     data.val_files=$DATA_HOME/data/verl-agent/text/test.parquet \
@@ -59,7 +62,7 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.ppo_mini_batch_size=64 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=8 \
     actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=0.01 \
+    actor_rollout_ref.actor.kl_loss_coef=0.001 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
@@ -79,8 +82,14 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.invalid_action_penalty_coef=0.1 \
     +actor_rollout_ref.actor.use_world_model_loss=True \
     +actor_rollout_ref.actor.world_model_loss_coef=1.0 \
-    +actor_rollout_ref.actor.world_model_loss_type=ce \
+    +actor_rollout_ref.actor.world_model_margin_prob=0.2 \
+    +actor_rollout_ref.actor.world_model_loss_type=mae \
+    +actor_rollout_ref.actor.world_model_margin_mean_fix=True \
     +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
+    +actor_rollout_ref.actor.world_model_coef_group_scale=True \
+    +actor_rollout_ref.actor.world_model_entropy_filter=True \
+    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=${WM_ENTROPY_FILTER_RATIO:-0.5} \
+    +actor_rollout_ref.actor.world_model_loss_dedup=True \
     algorithm.use_kl_in_reward=False \
     algorithm.norm_adv_by_std_in_grpo=True \
     env.env_name=Webshop \
@@ -90,12 +99,13 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m verl.trainer.main_ppo \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     +env.resources_per_worker.runtime_env.conda=verl-agent-webshop \
     trainer.critic_warmup=0 \
-    trainer.logger=['console','wandb'] \
+    trainer.logger=['console'] \
     trainer.project_name=$PROJECT_NAME \
     trainer.experiment_name=$EXPERIMENT_NAME \
-    trainer.n_gpus_per_node=2 \
+    trainer.n_gpus_per_node=4 \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
+    trainer.max_actor_ckpt_to_keep=5 \
     trainer.test_freq=10 \
     trainer.total_epochs=160 \
     trainer.val_before_train=False $@

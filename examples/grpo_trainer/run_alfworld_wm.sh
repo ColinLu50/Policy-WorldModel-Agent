@@ -6,7 +6,7 @@ ulimit -u 65536
 
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
 PROJECT_NAME="verl_agent_alfworld_qwen2.5_7b"
-EXPERIMENT_NAME="grpo_std_WMv18_clipped0.2_MAE_coef1.0_entropyfilter0.75_groupscale_kl1e-3_fixmean"
+EXPERIMENT_NAME="grpo_std_WMv18_clipped0.2_MAE_coef1.0_entropyfilter${WM_ENTROPY_FILTER_RATIO:-0.5}_groupscale_kl1e-3_fixmean"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -49,10 +49,10 @@ python3 -m examples.data_preprocess.prepare \
 #   - Clipped MAE: per-token loss = (1 - p) * I[p <= margin_prob]
 #     (world_model_loss_type=mae + margin_prob=0.2; margin_mean_fix=False)
 #   - world_model_coef_group_scale=True scales the WM coefficient by group.
-#   - world_model_entropy_filter=True keeps the top 0.75 ratio of samples.
+#   - world_model_entropy_filter=True keeps the top ${WM_ENTROPY_FILTER_RATIO:-0.5} ratio of samples.
 #   - world_model_loss_dedup=True deduplicates WM supervision within a batch.
 #   - base coef = 1.0
-CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m verl.trainer.main_ppo \
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3} python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=$DATA_HOME/data/verl-agent/text/train.parquet \
     data.val_files=$DATA_HOME/data/verl-agent/text/test.parquet \
@@ -95,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
     +actor_rollout_ref.actor.world_model_coef_group_scale=True \
     +actor_rollout_ref.actor.world_model_entropy_filter=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=0.75 \
+    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=${WM_ENTROPY_FILTER_RATIO:-0.5} \
     +actor_rollout_ref.actor.world_model_loss_dedup=True \
     algorithm.use_kl_in_reward=False \
     algorithm.norm_adv_by_std_in_grpo=True \
@@ -105,7 +105,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m verl.trainer.main_ppo \
     env.rollout.n=$group_size \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     trainer.critic_warmup=0 \
-    trainer.logger=['console','wandb'] \
+    trainer.logger=['console'] \
     trainer.project_name=$PROJECT_NAME \
     trainer.experiment_name=$EXPERIMENT_NAME \
     trainer.n_gpus_per_node=4 \

@@ -5,7 +5,8 @@ ulimit -u 65536
 
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
 PROJECT_NAME="verl_agent_webshop_qwen2.5_1.5b"
-EXPERIMENT_NAME="dapo_WMv14_mae_prob0.2_coef0.1"
+ENTROPY_FILTER_RATIO=${WM_ENTROPY_FILTER_RATIO:-0.5}
+EXPERIMENT_NAME="gigpo_WMv18_clipped0.2_MAE_coef1.0_entropyfilter${ENTROPY_FILTER_RATIO}_dedup_groupscale"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -14,7 +15,7 @@ LOG_FILE="${OUTPUT_DIR}/train.log"
 # If not already running in background via nohup, re-exec with nohup
 if [ -z "$_NOHUP_LAUNCHED" ]; then
     export _NOHUP_LAUNCHED=1
-    echo "Launching in background, logging to: ${LOG_FILE}"
+    echo "Launching entropy_filter=${ENTROPY_FILTER_RATIO} with dedup, logging to: ${LOG_FILE}"
     nohup bash "$0" "$@" > "$LOG_FILE" 2>&1 &
     echo "PID: $!"
     echo "$!" > "${OUTPUT_DIR}/pid"
@@ -27,13 +28,9 @@ num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment wo
 train_data_size=16
 val_data_size=128
 group_size=8
+mode="mean_norm" # "mean_norm" or "mean_std_norm"
 
-clip_ratio_low=0.2
-clip_ratio_high=0.28
-enable_filter_groups=True
-max_num_gen_batches=10
-
-DATA_HOME=./datasets
+DATA_HOME=./datasets/webshop_my
 MODEL_HUB=${MODEL_HUB:-$HOME/models}
 MODEL_PATH=$MODEL_HUB/Qwen2.5-1.5B-Instruct
 
@@ -45,8 +42,8 @@ python3 -m examples.data_preprocess.prepare \
     --local_dir $DATA_HOME/data/verl-agent/
 
 
-python3 -m verl.trainer.main_ppo \
-    algorithm.adv_estimator=grpo \
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} python3 -m verl.trainer.main_ppo \
+    algorithm.adv_estimator=gigpo \
     data.train_files=$DATA_HOME/data/verl-agent/text/train.parquet \
     data.val_files=$DATA_HOME/data/verl-agent/text/test.parquet \
     data.train_batch_size=$train_data_size \
@@ -64,8 +61,6 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.use_kl_loss=True \
     actor_rollout_ref.actor.kl_loss_coef=0.01 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
-    actor_rollout_ref.actor.clip_ratio_low=${clip_ratio_low} \
-    actor_rollout_ref.actor.clip_ratio_high=${clip_ratio_high} \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
@@ -83,13 +78,19 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.use_invalid_action_penalty=True \
     actor_rollout_ref.actor.invalid_action_penalty_coef=0.1 \
     +actor_rollout_ref.actor.use_world_model_loss=True \
-    +actor_rollout_ref.actor.world_model_loss_coef=0.1 \
+    +actor_rollout_ref.actor.world_model_loss_coef=1.0 \
     +actor_rollout_ref.actor.world_model_margin_prob=0.2 \
     +actor_rollout_ref.actor.world_model_loss_type=mae \
+    +actor_rollout_ref.actor.world_model_margin_mean_fix=False \
     +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
+    +actor_rollout_ref.actor.world_model_coef_group_scale=True \
+    +actor_rollout_ref.actor.world_model_entropy_filter=True \
+    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=$ENTROPY_FILTER_RATIO \
+    +actor_rollout_ref.actor.world_model_loss_dedup=True \
     algorithm.use_kl_in_reward=False \
-    algorithm.filter_groups.enable=${enable_filter_groups} \
-    algorithm.filter_groups.max_num_gen_batches=${max_num_gen_batches} \
+    algorithm.gamma=0.95 \
+    algorithm.gigpo.step_advantage_w=1.0 \
+    algorithm.gigpo.mode=$mode \
     env.env_name=Webshop \
     env.seed=0 \
     env.max_steps=15 \
@@ -97,12 +98,12 @@ python3 -m verl.trainer.main_ppo \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     +env.resources_per_worker.runtime_env.conda=verl-agent-webshop \
     trainer.critic_warmup=0 \
-    trainer.logger=['console','wandb'] \
+    trainer.logger=['console'] \
     trainer.project_name=$PROJECT_NAME \
     trainer.experiment_name=$EXPERIMENT_NAME \
     trainer.n_gpus_per_node=2 \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
     trainer.test_freq=10 \
-    trainer.total_epochs=200 \
+    trainer.total_epochs=160 \
     trainer.val_before_train=False $@

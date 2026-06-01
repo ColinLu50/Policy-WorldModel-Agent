@@ -7,8 +7,8 @@ val_data_size=512
 group_size=5
 
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
-PROJECT_NAME="verl_agent_search_qwen2.5_3b"
-EXPERIMENT_NAME="grpo_WMv17_clippedMAE0.2_allmean_coef1.0_adaptive_scale_8gpu"
+PROJECT_NAME="verl_agent_search_qwen2.5_7b"
+EXPERIMENT_NAME="grpo_WMv14_clipped0.2_MAE_coef1.0_entropyfilter${WM_ENTROPY_FILTER_RATIO:-0.5}_groupscale"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -23,7 +23,7 @@ norm_adv_by_std_in_grpo=True
 
 
 MODEL_HUB=${MODEL_HUB:-$HOME/models}
-MODEL_PATH=$MODEL_HUB/Qwen2.5-3B-Instruct
+MODEL_PATH=$MODEL_HUB/Qwen2.5-7B-Instruct
 
 
 
@@ -40,7 +40,7 @@ if [ -z "$_NOHUP_LAUNCHED" ]; then
     exit 0
 fi
 
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m verl.trainer.main_ppo \
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7} python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=$TRAIN_DATA \
     data.val_files=$VAL_DATA \
@@ -79,11 +79,13 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.actor.world_model_loss_coef=1.0 \
     +actor_rollout_ref.actor.world_model_margin_prob=0.2 \
     +actor_rollout_ref.actor.world_model_loss_type=mae \
+    +actor_rollout_ref.actor.world_model_margin_mean_fix=True \
     +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
-    +actor_rollout_ref.actor.world_model_coef_adaptive_scale=True \
-    +actor_rollout_ref.actor.world_model_margin_mean_fix=False \
+    +actor_rollout_ref.actor.world_model_coef_group_scale=True \
+    +actor_rollout_ref.actor.world_model_entropy_filter=True \
+    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=0.5 \
+    +actor_rollout_ref.actor.world_model_loss_dedup=True \
     algorithm.use_kl_in_reward=False \
-    algorithm.norm_adv_by_std_in_grpo=$norm_adv_by_std_in_grpo \
     env.env_name=search \
     env.seed=0 \
     env.max_steps=4 \
@@ -91,7 +93,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m verl.trainer.main_ppo \
     env.history_length=4 \
     env.search.search_url='http://127.0.0.1:5050/retrieve' \
     trainer.critic_warmup=0 \
-    trainer.logger=['console','wandb'] \
+    trainer.logger=['console'] \
     trainer.project_name=$PROJECT_NAME \
     trainer.experiment_name=$EXPERIMENT_NAME \
     trainer.n_gpus_per_node=8 \
@@ -99,4 +101,5 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m verl.trainer.main_ppo \
     trainer.save_freq=50 \
     trainer.test_freq=50 \
     trainer.total_epochs=1 \
+    trainer.total_training_steps=210 \
     trainer.val_before_train=False $@
