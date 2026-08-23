@@ -15,7 +15,6 @@ __pycache__/
 *$py.class
 dataset/*
 tensorflow/my_graph/*
-.idea/
 # C extensions
 *.so
 
@@ -54,6 +53,10 @@ htmlcov/
 .coverage
 .coverage.*
 .cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
 nosetests.xml
 coverage.xml
 *,cover
@@ -103,14 +106,25 @@ ENV/
 # Rope project settings
 .ropeproject
 
-# vscode
-.vscode
+# Editors and IDEs
+.vscode/
+.idea/
+.fleet/
+.history/
+.cursor/
+.windsurf/
+.zed/
+*.code-workspace
 
-# Mac
+# OS metadata
 .DS_Store
+Thumbs.db
+Desktop.ini
 
-# vim
+# Editor temporary files
 *.swp
+*.swo
+*~
 
 # ckpt
 *.lock
