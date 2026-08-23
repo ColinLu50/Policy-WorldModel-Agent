@@ -9,69 +9,77 @@
 [![Paper](https://img.shields.io/badge/arXiv-2606.02388-b31b1b.svg)](https://arxiv.org/abs/2606.02388)
 [![alphaXiv](https://img.shields.io/badge/alphaXiv-discuss-blue.svg)](https://www.alphaxiv.org/abs/2606.02388)
 [![Code](https://img.shields.io/badge/GitHub-code-black.svg)](https://github.com/ColinLu50/Policy-WorldModel-Agent)
-[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
+
 
 PaW reuses on-policy agent rollouts to jointly train action selection and next-observation prediction in the same language model, without adding a simulator or changing inference.
 
 </div>
 
 <p align="center">
-  <img src="assets/method_figure.png" width="100%" alt="Overview of Policy and World Modeling Co-Training">
+  <img src="assets/figure1.png" width="100%" alt="Comparison of world modeling paradigms for language agents">
 </p>
 
 ## Highlights
 
-- **World modeling from ordinary RL rollouts.** Each state-action-next-observation transition supplies dense dynamics supervision alongside the original policy signal.
-- **One model and one training pass.** The policy and world-model objectives update the same autoregressive model; appended prediction targets are masked out of the policy objective.
-- **Noise-aware co-training.** PaW selects high-uncertainty transitions, applies clipped mean absolute error (CMAE) to observation tokens, and adapts the auxiliary weight using rollout-group reward.
-- **No extra inference cost.** Deployment uses the trained model as a standard language-agent policy.
-- **Broad compatibility.** The implementation supports GRPO and GiGPO reproduction on ALFWorld, WebShop, and search-augmented QA; the PaW objective also composes with PPO and RLOO.
+- **Co-training from on-policy rollouts.** PaW learns policies and environment dynamics with the same model and rollout data.
+- **Noise-aware world modeling.** Transition selection, clipped MAE, and reward-adaptive balancing stabilize observation prediction.
+- **No extra inference cost.** The trained model is deployed as a standard language-agent policy.
 
 ## Method
 
-For a rollout group $g$, PaW augments the base reinforcement-learning objective with next-observation prediction:
+<p align="center">
+  <img src="assets/method_figure.png" width="100%" alt="Overview of PaW">
+</p>
+
+PaW jointly optimizes policy learning and next-observation prediction in the same model:
 
 $$
-\mathcal{L}_{\mathrm{PaW}}
+\mathcal{L}_{\mathrm{PaW}}(\theta)
 =
-\mathcal{L}_{\mathrm{RL}}
+\mathcal{L}_{\mathrm{RL}}(\theta)
 +
-\lambda_{\mathrm{WM},g}\,\mathcal{L}_{\mathrm{WM}}.
+\lambda_{\mathrm{WM}}\mathcal{L}_{\mathrm{WM}}(\theta).
 $$
 
-The released implementation uses three components:
-
-1. **Transition selection.** Rank candidate transitions by the mean negative log-probability of their sampled action tokens and retain the top fraction. The default selection ratio is $0.75$.
-2. **Clipped MAE.** For an observation-token probability $p_i$, use $(1-p_i)\mathbf{1}[p_i\leq\rho]$ with $\rho=0.2$. The mean is taken over all observation-token positions.
-3. **Reward-adaptive balancing.** Scale each rollout group by
+For an observation containing $N$ tokens, PaW computes the auxiliary objective with clipped mean absolute error (CMAE):
 
 $$
-\lambda_{\mathrm{WM},g}
+\mathcal{L}_{\mathrm{WM}}^{\mathrm{CMAE}}
 =
-\frac{R_{\max}-\bar{R}_g}{R_{\max}}.
+\frac{1}{N}
+\sum_{i=1}^{N}
+(1-p_i)\,\mathbf{1}[p_i \leq \rho],
 $$
 
-Repeated transitions in a training batch are deduplicated before auxiliary supervision is applied.
+where $p_i$ is the predicted probability of the $i$-th observation token and $\rho=0.2$. The denominator includes all observation tokens. By default, PaW deduplicates transitions, retains the top $75\%$ by action uncertainty, and adjusts the auxiliary weight using rollout-group reward.
 
 ## Results
 
 ALFWorld reports average success rate; WebShop reports success rate. All values below are percentages from the paper.
 
-| Model | RL algorithm | ALFWorld | WebShop |
-|---|---:|---:|---:|
-| Qwen2.5-1.5B-Instruct | GRPO | 70.0 → **77.9** | 60.6 → **68.6** |
-| Qwen2.5-1.5B-Instruct | GiGPO | 87.6 → **90.4** | 66.2 → **75.3** |
-| Qwen2.5-7B-Instruct | GRPO | 77.6 → **80.6** | 66.5 → **70.5** |
-| Qwen2.5-7B-Instruct | GiGPO | 90.8 → **91.8** | 73.8 → **76.7** |
+| Model | Method | ALFWorld | WebShop |
+|---|---|---:|---:|
+| Qwen2.5-1.5B-Instruct | GRPO | 70.0 | 60.6 |
+| Qwen2.5-1.5B-Instruct | GRPO w/ PaW | **77.9** | **68.6** |
+| Qwen2.5-1.5B-Instruct | GiGPO | 87.6 | 66.2 |
+| Qwen2.5-1.5B-Instruct | GiGPO w/ PaW | **90.4** | **75.3** |
+| Qwen2.5-7B-Instruct | GRPO | 77.6 | 66.5 |
+| Qwen2.5-7B-Instruct | GRPO w/ PaW | **80.6** | **70.5** |
+| Qwen2.5-7B-Instruct | GiGPO | 90.8 | 73.8 |
+| Qwen2.5-7B-Instruct | GiGPO w/ PaW | **91.8** | **76.7** |
 
 On seven search-augmented QA benchmarks, PaW improves the average score for both model scales and both RL algorithms.
 
-| Model | RL algorithm | Average score |
-|---|---:|---:|
-| Qwen2.5-3B-Instruct | GRPO | 43.9 → **44.8** |
-| Qwen2.5-3B-Instruct | GiGPO | 41.2 → **44.2** |
-| Qwen2.5-7B-Instruct | GRPO | 47.9 → **48.8** |
-| Qwen2.5-7B-Instruct | GiGPO | 45.8 → **47.5** |
+| Model | Method | Average score |
+|---|---|---:|
+| Qwen2.5-3B-Instruct | GRPO | 43.9 |
+| Qwen2.5-3B-Instruct | GRPO w/ PaW | **44.8** |
+| Qwen2.5-3B-Instruct | GiGPO | 41.2 |
+| Qwen2.5-3B-Instruct | GiGPO w/ PaW | **44.2** |
+| Qwen2.5-7B-Instruct | GRPO | 47.9 |
+| Qwen2.5-7B-Instruct | GRPO w/ PaW | **48.8** |
+| Qwen2.5-7B-Instruct | GiGPO | 45.8 |
+| Qwen2.5-7B-Instruct | GiGPO w/ PaW | **47.5** |
 
 PaW adds approximately **2.1%** wall-clock time and **2.4%** peak GPU memory in the ALFWorld/Qwen2.5-1.5B profiling setting reported in the paper.
 
@@ -196,7 +204,9 @@ Policy-WorldModel-Agent/
 │   ├── gigpo_trainer/            # GiGPO baselines and PaW reproduction scripts
 │   ├── data_preprocess/          # training-data preparation
 │   └── search/                   # local retrieval service
-├── assets/method_figure.png      # method overview
+├── assets/
+│   ├── figure1.png              # paper Figure 1
+│   └── method_figure.png        # PaW overview
 └── tests/trainer/ppo/            # RL and PaW unit tests
 ```
 
@@ -216,10 +226,3 @@ If you find PaW useful, please cite:
 }
 ```
 
-## Acknowledgements
-
-This codebase is built on [verl](https://github.com/volcengine/verl) and [verl-agent/GiGPO](https://github.com/langfengQ/verl-agent). The environments and data pipelines build on [ALFWorld](https://github.com/alfworld/alfworld), [WebShop](https://github.com/princeton-nlp/WebShop), and [Search-R1](https://github.com/PeterGriffinJin/Search-R1). We thank their authors and contributors.
-
-## License
-
-The repository is released under the [Apache License 2.0](LICENSE). Third-party components retain their original licenses.
