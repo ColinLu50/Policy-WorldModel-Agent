@@ -159,12 +159,12 @@ def compute_gigpo_outcome_advantage(token_level_rewards: torch.Tensor,
         raise ValueError(f"Unknown mode: {mode}")
     if episode_rewards is None:
         raise ValueError(
-            "GiGPO WM group-scale requires true rollout episode_rewards. "
+            "GiGPO PaW reward coefficient requires true rollout episode_rewards. "
             "Do not infer episode reward by summing per-step token_level_rewards."
         )
     
     # Compute episode relative advantages (Eq. 3 in the paper).
-    # Also returns per-row traj-level episode group mean (for WM coef group_scale).
+    # Also returns per-row traj-level episode group mean (for PaW reward coefficient).
     episode_advantages, ep_mean_vec = episode_norm_reward(
         token_level_rewards, response_mask, index, traj_index, epsilon, remove_std,
         episode_rewards=episode_rewards,
@@ -213,7 +213,7 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
             If False (i.e., standard episode-level adv), the mean and std are computed across trajectories within one group.
         episode_rewards: `(np.array)`
             True per-trajectory episode rewards from rollout. When provided, this
-            is used only for the WM coef group-scale mean, because multi-turn
+            is used only for the PaW reward coefficient mean, because multi-turn
             rows may already carry dense per-step scores and summing them across
             a trajectory can exceed the environment R_max.
     
@@ -223,7 +223,7 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
         ep_mean_vec: `(torch.Tensor)`
             shape: (bs,)  per-row traj-level episode group mean.
             Always computed with dedup over (uid, traj_uid) so that each
-            trajectory contributes once. Used for WM coef group_scale.
+            trajectory contributes once. Used for PaW reward coefficient.
     """
     response_length = token_level_rewards.shape[-1]
     scores = token_level_rewards.sum(dim=-1)
@@ -234,13 +234,13 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
     seen_pairs = set()
     with torch.no_grad():
         bsz = scores.shape[0]
-        # Separate traj-level aggregation for WM coef group_scale.
+        # Separate traj-level aggregation for PaW reward coefficient.
         # Use rollout's true episode_rewards: each active row from the same
         # trajectory carries the same env episode reward. Summing row scores is
         # wrong for dense multi-turn rewards and can exceed the env R_max.
         if episode_rewards is None:
             raise ValueError(
-                "episode_rewards is required for GiGPO WM group-scale mean; "
+                "episode_rewards is required for GiGPO PaW reward coefficient mean; "
                 "summing per-row token_level_rewards is incorrect."
             )
         episode_rewards = np.asarray(episode_rewards)
@@ -273,7 +273,7 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
                 id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
-        # Traj-level mean for WM coef.
+        # Traj-level mean for PaW reward coefficient.
         id2mean_traj = {}
         for idx, tscores in id2score_traj.items():
             t = torch.tensor(tscores, dtype=scores.dtype)

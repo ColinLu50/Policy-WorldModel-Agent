@@ -54,6 +54,13 @@ actor_rollout_ref:
     clip_ratio_high: 0.2
     clip_ratio_c: 3.0 # lower bound of the value for Dual-clip PPO from https://arxiv.org/pdf/1912.09729
     loss_agg_mode: "token-mean" # / "seq-mean-token-sum" / "seq-mean-token-mean"
+    paw:
+      enabled: false
+      selection_ratio: 0.75
+      loss_type: cmae
+      cmae_threshold: 0.2
+      loss_coefficient: 1.0
+      reward_adaptive: true
     entropy_coeff: 0.001
     use_invalid_action_penalty: True
     invalid_action_penalty_coef: 0.1

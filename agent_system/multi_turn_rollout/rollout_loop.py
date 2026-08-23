@@ -28,23 +28,9 @@ from agent_system.environments import EnvironmentManagerBase
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
-# WMv9 Strategy B: Synonymous ask prompts (randomly sampled per sample)
-WMV9_DIRECT_OBS_INSTRUCTION = "Do not think. Directly output the observation."
+DIRECT_OBS_INSTRUCTION = "Do not think. Directly output the observation."
 
-# Old prompt set, kept for easy rollback:
-# WMV9_ASK_PROMPTS = [
-#     "What will you observe after taking this action?",
-#     "Predict the observation.",
-#     "What happens next?",
-#     "What do you see after performing this action?",
-#     "Describe the expected observation.",
-#     "What is the result of this action?",
-#     "What observation follows this action?",
-#     "After this action, what will you see?",
-#     "What environment feedback do you expect?",
-#     "Predict what you will observe next.",
-# ]
-WMV9_ASK_PROMPTS = [
+PREDICTION_PROMPTS = [
     "Given the history and state, what does this action cause?",
     "Given the current state, what happens after this action?",
     "Based on the history, what result follows this action?",
@@ -82,332 +68,67 @@ class TrajectoryCollector:
         self.processor = processor
 
     def _compute_wm_append_keep_mask(self, batch: DataProto, next_obs: dict) -> torch.Tensor:
-        """Precompute which rows should receive appended WM tokens.
-
-        Dedup / entropy filters are applied before appending the synthetic WM
-        turn so filtered rows avoid extra tokens in old-log-prob and actor
-        forward passes. Later trainer-side filters still act as a safety net
-        for rows duplicated by batch padding.
-        """
+        """Select unique, high-uncertainty transitions for PaW supervision."""
         responses = batch.batch["responses"]
         raw_obs_texts = next_obs.get("anchor", next_obs.get("text", None))
-        bs = responses.size(0)
+        batch_size = responses.size(0)
         device = responses.device
-        # Step 0 is a valid (reset_obs, action_0) -> next_obs transition for the
-        # WMv9 response-side target, so all steps are eligible by default. The
-        # WMv2 step>0 exclusion was tied to prompt-side obs masking and no
-        # longer applies here.
-        keep = torch.ones(bs, dtype=torch.bool, device=device)
+        keep = torch.ones(batch_size, dtype=torch.bool, device=device)
 
-        dedup_kept = keep.detach().cpu().numpy().astype(bool)
-        dedup_filtered = np.zeros(bs, dtype=bool)
-        entropy_kept = np.ones(bs, dtype=bool)
-        entropy_eligible = keep.detach().cpu().numpy().astype(bool)
-        entropy_proxy = np.full(bs, np.nan, dtype=np.float32)
-        entropy_threshold = np.full(bs, np.nan, dtype=np.float32)
+        input_ids = batch.batch["input_ids"]
+        attention_mask = batch.batch["attention_mask"]
+        seen = set()
+        dedup_filtered = np.zeros(batch_size, dtype=bool)
+        for i in range(batch_size):
+            ids_bytes = input_ids[i][attention_mask[i] > 0].detach().cpu().numpy().tobytes()
+            if raw_obs_texts is not None:
+                obs_text = raw_obs_texts[i] if isinstance(raw_obs_texts[i], str) else str(raw_obs_texts[i])
+                ids_bytes += b"\xffpaw_obs\xff" + obs_text.encode("utf-8", errors="replace")
+            transition_hash = hashlib.sha1(ids_bytes).digest()
+            if transition_hash in seen:
+                keep[i] = False
+                dedup_filtered[i] = True
+            else:
+                seen.add(transition_hash)
 
-        if self.config.actor_rollout_ref.actor.get("world_model_loss_dedup", False):
-            input_ids = batch.batch["input_ids"]
-            attn = batch.batch["attention_mask"]
-            seen: set = set()
-            for i in range(bs):
-                if not keep[i].item():
-                    continue
-                ids_bytes = input_ids[i][attn[i] > 0].detach().cpu().numpy().tobytes()
-                if raw_obs_texts is not None:
-                    obs_text = raw_obs_texts[i] if isinstance(raw_obs_texts[i], str) else str(raw_obs_texts[i])
-                    ids_bytes += b"\xffwm_obs\xff" + obs_text.encode("utf-8", errors="replace")
-                h = hashlib.sha1(ids_bytes).digest()
-                if h in seen:
-                    keep[i] = False
-                    dedup_kept[i] = False
-                    dedup_filtered[i] = True
-                else:
-                    seen.add(h)
+        rollout_log_probs = batch.batch.get("rollout_log_probs")
+        if rollout_log_probs is None:
+            raise KeyError("PaW transition selection requires rollout_log_probs.")
 
-        if self.config.actor_rollout_ref.actor.get("world_model_entropy_filter", False):
-            rollout_lp = batch.batch.get("rollout_log_probs", None)
-            if rollout_lp is not None and keep.any():
-                entropy_eligible = keep.detach().cpu().numpy().astype(bool)
-                attention_mask = batch.batch["attention_mask"]
-                resp_len = responses.size(1)
-                action_mask = attention_mask[:, -resp_len:].float()
-                action_token_count = action_mask.sum(dim=1).clamp(min=1)
-                proxy_entropy = -(rollout_lp * action_mask).sum(dim=1) / action_token_count
+        paw_config = self.config.actor_rollout_ref.actor.get("paw", {})
+        selection_ratio = float(paw_config.get("selection_ratio", 0.75))
+        if not 0.0 < selection_ratio <= 1.0:
+            raise ValueError(f"paw.selection_ratio must be in (0, 1], got {selection_ratio}.")
 
-                eligible_rows = keep.nonzero(as_tuple=True)[0]
-                filter_ratio = self.config.actor_rollout_ref.actor.get("world_model_entropy_filter_ratio", 0.5)
-                k = max(1, int(eligible_rows.numel() * filter_ratio))
-                k = min(k, eligible_rows.numel())
-                eligible_entropy = proxy_entropy[eligible_rows]
-                threshold = eligible_entropy.topk(k).values[-1]
-                low_entropy_rows = eligible_rows[eligible_entropy < threshold]
-                if len(low_entropy_rows) > 0:
-                    keep[low_entropy_rows] = False
-
-                entropy_proxy = proxy_entropy.detach().cpu().numpy().astype(np.float32)
-                entropy_threshold[:] = float(threshold.detach().cpu().item())
-                entropy_kept = keep.detach().cpu().numpy().astype(bool)
+        eligible = keep.detach().cpu().numpy().astype(bool)
+        response_mask = attention_mask[:, -responses.size(1):].float()
+        action_token_count = response_mask.sum(dim=1).clamp(min=1)
+        uncertainty_score = -(rollout_log_probs * response_mask).sum(dim=1) / action_token_count
+        eligible_rows = keep.nonzero(as_tuple=True)[0]
+        selected = torch.zeros_like(keep)
+        threshold = torch.tensor(float("nan"), dtype=uncertainty_score.dtype, device=device)
+        if eligible_rows.numel() > 0:
+            selected_count = max(1, int(eligible_rows.numel() * selection_ratio))
+            selected_count = min(selected_count, eligible_rows.numel())
+            selected_indices = uncertainty_score[eligible_rows].topk(selected_count).indices
+            selected[eligible_rows[selected_indices]] = True
+            threshold = uncertainty_score[eligible_rows[selected_indices]].min()
+        keep &= selected
 
         batch.non_tensor_batch["wm_append_keep"] = keep.detach().cpu().numpy().astype(bool)
-        batch.non_tensor_batch["wm_dedup_filter_kept"] = dedup_kept
         batch.non_tensor_batch["wm_dedup_filter_filtered"] = dedup_filtered
-        batch.non_tensor_batch["wm_entropy_filter_eligible"] = entropy_eligible
-        batch.non_tensor_batch["wm_entropy_filter_kept"] = entropy_kept
-        batch.non_tensor_batch["wm_entropy_proxy"] = entropy_proxy
-        batch.non_tensor_batch["wm_entropy_threshold"] = entropy_threshold
+        batch.non_tensor_batch["wm_selector_eligible"] = eligible
+        batch.non_tensor_batch["wm_selector_kept"] = keep.detach().cpu().numpy().astype(bool)
+        batch.non_tensor_batch["wm_selector_score"] = uncertainty_score.detach().cpu().numpy().astype(np.float32)
+        batch.non_tensor_batch["wm_selector_threshold"] = np.full(
+            batch_size, float(threshold.detach().cpu().item()), dtype=np.float32
+        )
         return keep
+    def _append_observation_prediction(self, batch: DataProto, next_obs: dict, wm_append_keep: torch.Tensor = None) -> DataProto:
+        """Append a prediction request and the next observation after the action.
 
-    def _append_obs_to_response(self, batch: DataProto, next_obs: dict, wm_append_keep: torch.Tensor = None) -> DataProto:
-        """Append next observation tokens to response for world model loss (WMv7).
-
-        Inserts <obs>...</obs> tokens BEFORE the EOS token, pushing EOS to the end.
-        Skips samples where the response doesn't contain </action> (invalid output).
-
-        Result: [action..., <obs>obs_text</obs>, EOS, pad...]
-        - policy loss on action tokens (before obs)
-        - WM loss on obs tokens + EOS (wm_obs_mask_resp=1)
-        """
-        raw_obs_texts = next_obs.get('anchor', next_obs.get('text', None))
-        if raw_obs_texts is None:
-            return batch
-
-        responses = batch.batch['responses']       # (bs, resp_len), right-padded
-        input_ids = batch.batch['input_ids']        # (bs, prompt_len + resp_len)
-        attention_mask = batch.batch['attention_mask']
-        position_ids = batch.batch['position_ids']
-        bs, resp_len = responses.shape
-        prompt_len = input_ids.shape[1] - resp_len
-        device = input_ids.device
-        pad_token_id = self.tokenizer.pad_token_id
-        eos_token_id = self.tokenizer.eos_token_id
-        if wm_append_keep is None:
-            wm_append_keep = torch.ones(bs, dtype=torch.bool, device=device)
-
-        # Tokenize </action> for validity check
-        action_close_ids = self.tokenizer.encode("</action>", add_special_tokens=False)
-        action_close_len = len(action_close_ids)
-
-        # Batch tokenize obs texts wrapped in <obs>...</obs> tags (right-padded)
-        obs_texts = [
-            "\n<obs>" + (t if isinstance(t, str) else str(t)) + "</obs>"
-            for i, t in enumerate(raw_obs_texts)
-            if wm_append_keep[i].item()
-        ]
-        if obs_texts:
-            tokenized = self.tokenizer(obs_texts, add_special_tokens=False, padding=True,
-                                       return_tensors='pt', return_attention_mask=True)
-            obs_ids_kept = tokenized['input_ids'].to(device=device, dtype=input_ids.dtype)
-            obs_attn = tokenized['attention_mask'].to(device=device)
-            max_obs_len = obs_ids_kept.shape[1]
-            obs_lens_kept = obs_attn.sum(dim=1).int()
-        else:
-            max_obs_len = 0
-            obs_ids_kept = None
-            obs_lens_kept = None
-
-        new_resp_len = resp_len + max_obs_len
-        actual_resp_lens = attention_mask[:, prompt_len:].sum(dim=1).int()
-
-        # Extend tensors
-        new_responses = torch.full((bs, new_resp_len), pad_token_id, dtype=responses.dtype, device=device)
-        new_responses[:, :resp_len] = responses
-
-        new_input_ids = torch.full((bs, prompt_len + new_resp_len), pad_token_id, dtype=input_ids.dtype, device=device)
-        new_input_ids[:, :prompt_len + resp_len] = input_ids
-
-        new_attn_mask = torch.zeros((bs, prompt_len + new_resp_len), dtype=attention_mask.dtype, device=device)
-        new_attn_mask[:, :prompt_len + resp_len] = attention_mask
-
-        new_pos_ids = torch.zeros((bs, prompt_len + new_resp_len), dtype=position_ids.dtype, device=device)
-        new_pos_ids[:, :prompt_len + resp_len] = position_ids
-
-        wm_obs_mask_resp = torch.zeros((bs, new_resp_len), dtype=torch.float32, device=device)
-
-        kept_offset = 0
-        for i in range(bs):
-            if not wm_append_keep[i].item():
-                continue
-            arl = actual_resp_lens[i].item()  # actual response length (includes EOS)
-            ol = obs_lens_kept[kept_offset].item()
-
-            # Find the first EOS position in response
-            resp_tokens = responses[i, :arl]
-            eos_positions = (resp_tokens == eos_token_id).nonzero(as_tuple=True)[0]
-            if len(eos_positions) > 0:
-                eos_pos = eos_positions[0].item()
-            else:
-                eos_pos = arl  # no EOS found
-
-            # Check if response ends with </action> before EOS (valid output)
-            if eos_pos < action_close_len:
-                kept_offset += 1
-                continue  # too short, skip
-            action_end_tokens = responses[i, eos_pos - action_close_len:eos_pos].tolist()
-            if action_end_tokens != action_close_ids:
-                kept_offset += 1
-                continue  # invalid output (no </action>), skip obs insertion
-
-            # Insert obs tokens at eos_pos, push EOS after obs
-            # Before: [action..., EOS, pad...]
-            # After:  [action..., obs..., EOS, pad...]
-            new_responses[i, eos_pos:eos_pos + ol] = obs_ids_kept[kept_offset, :ol]
-            new_responses[i, eos_pos + ol] = eos_token_id
-
-            new_input_ids[i, prompt_len + eos_pos:prompt_len + eos_pos + ol] = obs_ids_kept[kept_offset, :ol]
-            new_input_ids[i, prompt_len + eos_pos + ol] = eos_token_id
-
-            new_attn_mask[i, prompt_len + eos_pos:prompt_len + eos_pos + ol + 1] = 1  # obs + EOS
-
-            last_pos = position_ids[i, prompt_len + eos_pos - 1] if eos_pos > 0 else position_ids[i, prompt_len - 1]
-            new_pos_ids[i, prompt_len + eos_pos:prompt_len + eos_pos + ol + 1] = (
-                last_pos + 1 + torch.arange(ol + 1, device=device)
-            )
-
-            # WM loss mask: obs tokens + EOS
-            wm_obs_mask_resp[i, eos_pos:eos_pos + ol + 1] = 1.0
-            kept_offset += 1
-
-        batch.batch['responses'] = new_responses
-        batch.batch['input_ids'] = new_input_ids
-        batch.batch['attention_mask'] = new_attn_mask
-        batch.batch['position_ids'] = new_pos_ids
-        batch.batch['wm_obs_mask_resp'] = wm_obs_mask_resp
-
-        if 'rollout_log_probs' in batch.batch:
-            old_log_probs = batch.batch['rollout_log_probs']
-            new_log_probs = torch.full((bs, new_resp_len), -1.0, dtype=old_log_probs.dtype, device=device)
-            new_log_probs[:, :resp_len] = old_log_probs
-            batch.batch['rollout_log_probs'] = new_log_probs
-
-        return batch
-
-    def _append_obs_as_user_turn(self, batch: DataProto, next_obs: dict, wm_append_keep: torch.Tensor = None) -> DataProto:
-        """WMv9 Strategy A: Append observation as a standard user chat turn after EOS.
-
-        Uses natural multi-turn chat template format:
-          ...<|im_end|>  (original assistant EOS)
-          <|im_start|>user\n{obs_text}<|im_end|>  (appended user turn)
-
-        The entire appended turn is marked for WM loss (wm_obs_mask_resp=1).
-        """
-        raw_obs_texts = next_obs.get('anchor', next_obs.get('text', None))
-        if raw_obs_texts is None:
-            return batch
-
-        responses = batch.batch['responses']
-        input_ids = batch.batch['input_ids']
-        attention_mask = batch.batch['attention_mask']
-        position_ids = batch.batch['position_ids']
-        bs, resp_len = responses.shape
-        prompt_len = input_ids.shape[1] - resp_len
-        device = input_ids.device
-        pad_token_id = self.tokenizer.pad_token_id
-        eos_token_id = self.tokenizer.eos_token_id
-        if wm_append_keep is None:
-            wm_append_keep = torch.ones(bs, dtype=torch.bool, device=device)
-
-        # Tokenize each obs as a user turn using chat template (no generation prompt)
-        all_turn_ids = []
-        all_turn_lens = []
-        for i, text in enumerate(raw_obs_texts):
-            if not wm_append_keep[i].item():
-                all_turn_ids.append([])
-                all_turn_lens.append(0)
-                continue
-            t = text if isinstance(text, str) else str(text)
-            # Prepend \n to separate from previous <|im_end|>
-            turn_text = f"\n<|im_start|>user\n{t}<|im_end|>"
-            turn_ids = self.tokenizer.encode(turn_text, add_special_tokens=False)
-            all_turn_ids.append(turn_ids)
-            all_turn_lens.append(len(turn_ids))
-
-        max_turn_len = max(all_turn_lens) if all_turn_lens else 0
-        # Pad turn_ids to same length
-        turn_ids_padded = torch.full((bs, max_turn_len), pad_token_id, dtype=input_ids.dtype, device=device)
-        for i, ids in enumerate(all_turn_ids):
-            if ids:
-                turn_ids_padded[i, :len(ids)] = torch.tensor(ids, dtype=input_ids.dtype, device=device)
-
-        new_resp_len = resp_len + max_turn_len
-        actual_resp_lens = attention_mask[:, prompt_len:].sum(dim=1).int()
-
-        # Extend tensors
-        new_responses = torch.full((bs, new_resp_len), pad_token_id, dtype=responses.dtype, device=device)
-        new_responses[:, :resp_len] = responses
-
-        new_input_ids = torch.full((bs, prompt_len + new_resp_len), pad_token_id, dtype=input_ids.dtype, device=device)
-        new_input_ids[:, :prompt_len + resp_len] = input_ids
-
-        new_attn_mask = torch.zeros((bs, prompt_len + new_resp_len), dtype=attention_mask.dtype, device=device)
-        new_attn_mask[:, :prompt_len + resp_len] = attention_mask
-
-        new_pos_ids = torch.zeros((bs, prompt_len + new_resp_len), dtype=position_ids.dtype, device=device)
-        new_pos_ids[:, :prompt_len + resp_len] = position_ids
-
-        wm_obs_mask_resp = torch.zeros((bs, new_resp_len), dtype=torch.float32, device=device)
-
-        for i in range(bs):
-            if not wm_append_keep[i].item():
-                continue
-            arl = actual_resp_lens[i].item()
-            tl = all_turn_lens[i]
-            if tl <= 0:
-                continue
-
-            # Find EOS position in response
-            resp_tokens = responses[i, :arl]
-            eos_positions = (resp_tokens == eos_token_id).nonzero(as_tuple=True)[0]
-            if len(eos_positions) == 0:
-                continue  # no EOS = output truncated at max_length, skip WM append
-
-            eos_pos = eos_positions[0].item()
-
-            # Insert after EOS: position = eos_pos + 1
-            insert_pos = eos_pos + 1
-
-            # Truncate if not enough room
-            avail = new_resp_len - insert_pos
-            if avail <= 0:
-                continue
-            tl_actual = min(tl, avail)
-
-            new_responses[i, insert_pos:insert_pos + tl_actual] = turn_ids_padded[i, :tl_actual]
-            new_input_ids[i, prompt_len + insert_pos:prompt_len + insert_pos + tl_actual] = turn_ids_padded[i, :tl_actual]
-            new_attn_mask[i, prompt_len + insert_pos:prompt_len + insert_pos + tl_actual] = 1
-
-            last_pos = position_ids[i, prompt_len + eos_pos] if eos_pos < arl else position_ids[i, prompt_len + arl - 1]
-            new_pos_ids[i, prompt_len + insert_pos:prompt_len + insert_pos + tl_actual] = (
-                last_pos + 1 + torch.arange(tl_actual, device=device)
-            )
-
-            # WM mask: entire appended turn
-            wm_obs_mask_resp[i, insert_pos:insert_pos + tl_actual] = 1.0
-
-        batch.batch['responses'] = new_responses
-        batch.batch['input_ids'] = new_input_ids
-        batch.batch['attention_mask'] = new_attn_mask
-        batch.batch['position_ids'] = new_pos_ids
-        batch.batch['wm_obs_mask_resp'] = wm_obs_mask_resp
-
-        if 'rollout_log_probs' in batch.batch:
-            old_log_probs = batch.batch['rollout_log_probs']
-            new_log_probs = torch.full((bs, new_resp_len), -1.0, dtype=old_log_probs.dtype, device=device)
-            new_log_probs[:, :resp_len] = old_log_probs
-            batch.batch['rollout_log_probs'] = new_log_probs
-
-        return batch
-
-    def _append_obs_as_llm_predict(self, batch: DataProto, next_obs: dict, wm_append_keep: torch.Tensor = None) -> DataProto:
-        """WMv9 Strategy B: Append obs as user-ask + assistant-answer turns after EOS.
-
-        Uses the tokenizer's native multi-turn chat template:
-          ... original assistant action
-          user: {ask_text} + no-thinking instruction
-          assistant: {obs_text}
-
-        The ask prompt is randomly sampled from WMV9_ASK_PROMPTS per sample.
-        Only the assistant answer portion is marked for WM loss (wm_obs_mask_resp=1).
+        The entire appended turn is excluded from the policy loss, while only
+        the assistant observation answer is used for world-model supervision.
         """
         raw_obs_texts = next_obs.get('anchor', next_obs.get('text', None))
         if raw_obs_texts is None:
@@ -438,7 +159,7 @@ class TrajectoryCollector:
                 continue
             t = text if isinstance(text, str) else str(text)
             turn_ids, answer_start, answer_len = self._build_llm_predict_turn_ids(
-                random.choice(WMV9_ASK_PROMPTS),
+                random.choice(PREDICTION_PROMPTS),
                 t,
             )
             all_turn_ids.append(turn_ids)
@@ -554,12 +275,12 @@ class TrajectoryCollector:
         return text
 
     def _build_llm_predict_turn_ids(self, ask_text: str, obs_text: str):
-        """Build appended llm_predict turn ids with the tokenizer's native chat template."""
+        """Build prediction-turn token ids with the tokenizer's native chat template."""
         apply_chat_template_kwargs = self.config.data.get("apply_chat_template_kwargs", {})
-        ask_content = f"{ask_text}\n{WMV9_DIRECT_OBS_INSTRUCTION}"
+        ask_content = f"{ask_text}\n{DIRECT_OBS_INSTRUCTION}"
 
-        DUMMY_USER_MARKER = "__wm_dummy_user__"
-        DUMMY_ASSISTANT_MARKER = "__wm_dummy_assistant__"
+        DUMMY_USER_MARKER = "__paw_dummy_user__"
+        DUMMY_ASSISTANT_MARKER = "__paw_dummy_assistant__"
 
         prefix_messages = [
             {"role": "user", "content": DUMMY_USER_MARKER},
@@ -664,10 +385,6 @@ class TrajectoryCollector:
         else:
             print(f"Warning: No text observation found!")
 
-        # Check for obs_segments (WMv5: segment-based tokenization for obs mask)
-        obs_segments_list = obs.get('obs_segments', None)
-        obs_segments = obs_segments_list[item] if obs_segments_list is not None else None
-
         chat = np.array([{
             "content": obs_content,
             "role": "user",
@@ -751,40 +468,6 @@ class TrajectoryCollector:
                 raw_prompt_ids = raw_prompt_ids[:left_half] + raw_prompt_ids[-right_half:]
             elif self.config.data.truncation == "error":
                 raise RuntimeError(f"Prompt length {len(raw_prompt_ids)} is longer than {self.config.data.max_prompt_length}.")
-
-        # Build WM obs mask via segment-based tokenization (WMv5)
-        if obs_segments is not None:
-            all_token_ids = []
-            all_mask = []
-
-            # Qwen2.5 chat template: <|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n
-            chat_prefix = "<|im_start|>user\n"
-            chat_suffix = "<|im_end|>\n<|im_start|>assistant\n"
-
-            prefix_ids = self.tokenizer.encode(chat_prefix, add_special_tokens=False)
-            suffix_ids = self.tokenizer.encode(chat_suffix, add_special_tokens=False)
-
-            all_token_ids.extend(prefix_ids)
-            all_mask.extend([0] * len(prefix_ids))
-
-            for seg_text, is_obs in obs_segments:
-                seg_ids = self.tokenizer.encode(seg_text, add_special_tokens=False)
-                all_token_ids.extend(seg_ids)
-                all_mask.extend([1 if is_obs else 0] * len(seg_ids))
-
-            all_token_ids.extend(suffix_ids)
-            all_mask.extend([0] * len(suffix_ids))
-
-            # Left-pad to max_prompt_length (same as input_ids)
-            max_len = self.config.data.max_prompt_length
-            if len(all_token_ids) > max_len:
-                # Truncate from left (matching left truncation of input_ids)
-                all_token_ids = all_token_ids[-max_len:]
-                all_mask = all_mask[-max_len:]
-
-            pad_len = max_len - len(all_token_ids)
-            wm_obs_mask = torch.tensor([0] * pad_len + all_mask, dtype=torch.float32)
-            row_dict['wm_obs_mask'] = wm_obs_mask
 
         # Build final output dict
         row_dict.update({
@@ -1009,18 +692,10 @@ class TrajectoryCollector:
                 )
                 batch.non_tensor_batch['done'] = np.array(dones, dtype=object)
 
-            # Append next_obs to response for world model loss (training only)
-            if is_train and self.config.actor_rollout_ref.actor.get('use_world_model_loss', False):
+            paw_config = self.config.actor_rollout_ref.actor.get("paw", {})
+            if is_train and paw_config.get("enabled", False):
                 wm_append_keep = self._compute_wm_append_keep_mask(batch, next_obs)
-                obs_mode = self.config.actor_rollout_ref.actor.get('world_model_obs_mode', 'v7')
-                if obs_mode == 'user_append':
-                    batch = self._append_obs_as_user_turn(batch, next_obs, wm_append_keep=wm_append_keep)
-                elif obs_mode == 'llm_predict':
-                    batch = self._append_obs_as_llm_predict(batch, next_obs, wm_append_keep=wm_append_keep)
-                else:  # 'v7' or default
-                    # batch = self._append_obs_to_response(batch, next_obs)
-                    raise Exception(f"Wrong obs mode {obs_mode}")
-
+                batch = self._append_observation_prediction(batch, next_obs, wm_append_keep=wm_append_keep)
             if len(rewards.shape) == 2:
                 rewards = rewards.squeeze(1)
             if len(dones.shape) == 2:

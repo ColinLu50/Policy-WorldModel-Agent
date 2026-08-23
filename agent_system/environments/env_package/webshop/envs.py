@@ -153,7 +153,6 @@ class WebshopMultiProcessEnv:
             self.goal_idxs = range(500)
         else:
             self.goal_idxs = range(500, len(goals))
-        self.dropped_goal_idxs = set()
             
         print(self.goal_idxs)
 
@@ -194,38 +193,16 @@ class WebshopMultiProcessEnv:
         return obs_list, reward_list, done_list, info_list
 
     def reset(self):
-        active_goal_idxs = np.array([i for i in self.goal_idxs if i not in self.dropped_goal_idxs], dtype=np.int64)
-        if len(active_goal_idxs) < self.env_num:
-            raise RuntimeError(
-                f"WebShop active goal pool too small: {len(active_goal_idxs)} active goals, "
-                f"need env_num={self.env_num}. Dropped={len(self.dropped_goal_idxs)}."
-            )
-        idx = self._rng.choice(active_goal_idxs, size=self.env_num, replace=False)
+        idx = self._rng.choice(self.goal_idxs, size=self.env_num, replace=False)
         idx = np.repeat(idx, self.group_n).tolist()
 
-        # Send reset commands to all workers
-        futures = []
-        for worker, i in zip(self._workers, idx):
-            future = worker.reset.remote(i)
-            futures.append(future)
-
-        # Collect results
+        futures = [worker.reset.remote(i) for worker, i in zip(self._workers, idx)]
         results = ray.get(futures)
         obs_list, info_list = [], []
-        for goal_idx, (obs, info) in zip(idx, results):
-            info["goal_idx"] = int(goal_idx)
+        for obs, info in results:
             obs_list.append(obs)
             info_list.append(info)
-
         return obs_list, info_list
-
-    def drop_goal_idxs(self, goal_idxs: list[int]):
-        """Remove mastered train goals from future reset sampling."""
-        if not self.is_train:
-            return
-        self.dropped_goal_idxs.update(int(i) for i in goal_idxs)
-        print(f"[WebShop Sampler] dropped={len(self.dropped_goal_idxs)} active={len(self.goal_idxs) - len(self.dropped_goal_idxs)}")
-
     # ------------------------------------------------------------------
     # Convenience helpers ----------------------------------------------
     # ------------------------------------------------------------------

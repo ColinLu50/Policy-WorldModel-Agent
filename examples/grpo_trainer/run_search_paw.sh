@@ -8,7 +8,7 @@ group_size=5
 
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
 PROJECT_NAME="verl_agent_search_qwen2.5_7b"
-EXPERIMENT_NAME="grpo_WMv14_clipped0.2_MAE_coef1.0_entropyfilter${WM_ENTROPY_FILTER_RATIO:-0.5}_groupscale"
+EXPERIMENT_NAME="grpo_paw_search_cmae0.2_selector${PAW_SELECTION_RATIO:-0.75}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -75,16 +75,12 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7} python3 -m verl.tr
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     actor_rollout_ref.actor.use_invalid_action_penalty=True \
     actor_rollout_ref.actor.invalid_action_penalty_coef=0.01 \
-    +actor_rollout_ref.actor.use_world_model_loss=True \
-    +actor_rollout_ref.actor.world_model_loss_coef=1.0 \
-    +actor_rollout_ref.actor.world_model_margin_prob=0.2 \
-    +actor_rollout_ref.actor.world_model_loss_type=mae \
-    +actor_rollout_ref.actor.world_model_margin_mean_fix=True \
-    +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
-    +actor_rollout_ref.actor.world_model_coef_group_scale=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=0.5 \
-    +actor_rollout_ref.actor.world_model_loss_dedup=True \
+    actor_rollout_ref.actor.paw.enabled=True \
+    actor_rollout_ref.actor.paw.selection_ratio=${PAW_SELECTION_RATIO:-0.75} \
+    actor_rollout_ref.actor.paw.loss_type=cmae \
+    actor_rollout_ref.actor.paw.cmae_threshold=0.2 \
+    actor_rollout_ref.actor.paw.loss_coefficient=1.0 \
+    actor_rollout_ref.actor.paw.reward_adaptive=True \
     algorithm.use_kl_in_reward=False \
     env.env_name=search \
     env.seed=0 \

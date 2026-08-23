@@ -7,7 +7,7 @@ ulimit -u 65536
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
 PROJECT_NAME="verl_agent_alfworld_qwen2.5_1.5b_GIGPO"
 SEED=0
-EXPERIMENT_NAME="gigpo_WMv14_clipped0.2_MAE_coef1.0_entropyfilter${WM_ENTROPY_FILTER_RATIO:-0.5}_groupscale_seed${SEED}"
+EXPERIMENT_NAME="gigpo_paw_alfworld_cmae0.2_selector${PAW_SELECTION_RATIO:-0.75}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -50,13 +50,7 @@ python3 -m examples.data_preprocess.prepare \
 echo "start train"
 
 
-# WMv14 + group-scaled clipped MAE:
-#   - Clipped MAE: per-token loss = (1 - p) * I[p <= margin_prob]
-#     (world_model_loss_type=mae + margin_prob=0.2; margin_mean_fix=False)
-#   - world_model_coef_group_scale=True scales the WM coefficient by group.
-#   - world_model_entropy_filter=True keeps the top ${WM_ENTROPY_FILTER_RATIO:-0.5} ratio of samples.
-#   - world_model_loss_dedup=True deduplicates WM supervision within a batch.
-#   - base coef = 1.0
+# PaW jointly optimizes the policy objective and next-observation prediction.
 CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=gigpo \
     data.train_files=$DATA_HOME/data/verl-agent/text/train.parquet \
@@ -92,16 +86,12 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} python3 -m verl.trainer.main_p
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     actor_rollout_ref.actor.use_invalid_action_penalty=True \
     actor_rollout_ref.actor.invalid_action_penalty_coef=0.1 \
-    +actor_rollout_ref.actor.use_world_model_loss=True \
-    +actor_rollout_ref.actor.world_model_loss_coef=1.0 \
-    +actor_rollout_ref.actor.world_model_margin_prob=0.2 \
-    +actor_rollout_ref.actor.world_model_loss_type=mae \
-    +actor_rollout_ref.actor.world_model_margin_mean_fix=False \
-    +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
-    +actor_rollout_ref.actor.world_model_coef_group_scale=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=${WM_ENTROPY_FILTER_RATIO:-0.5} \
-    +actor_rollout_ref.actor.world_model_loss_dedup=True \
+    actor_rollout_ref.actor.paw.enabled=True \
+    actor_rollout_ref.actor.paw.selection_ratio=${PAW_SELECTION_RATIO:-0.75} \
+    actor_rollout_ref.actor.paw.loss_type=cmae \
+    actor_rollout_ref.actor.paw.cmae_threshold=0.2 \
+    actor_rollout_ref.actor.paw.loss_coefficient=1.0 \
+    actor_rollout_ref.actor.paw.reward_adaptive=True \
     algorithm.use_kl_in_reward=False \
     algorithm.gamma=0.95 \
     algorithm.gigpo.step_advantage_w=1.0 \

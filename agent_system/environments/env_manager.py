@@ -131,28 +131,9 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
             
 
 class AlfWorldEnvironmentManager(EnvironmentManagerBase):
-    def __init__(self, envs, projection_f, config, enable_demo=True):
+    def __init__(self, envs, projection_f, config):
         self.memory = SimpleMemory()
         super().__init__(envs, projection_f, config)
-
-        # WMv5: Enable obs segments for world model loss mask
-        self.use_world_model_loss = getattr(config.actor_rollout_ref.actor, 'use_world_model_loss', False)
-
-        # WMv2: Load demo trajectories if configured (disabled for val envs)
-        self.use_world_model_demo = getattr(config.env, 'use_world_model_demo', False) and enable_demo
-        self.demo_trajectories = None
-        if self.use_world_model_demo:
-            import json
-            demo_path = getattr(config.env, 'world_model_demo_path', None)
-            if demo_path is None:
-                demo_path = os.path.join(
-                    os.path.dirname(__file__),
-                    'env_package/alfworld/demo_trajectories.json'
-                )
-            with open(demo_path, 'r') as f:
-                self.demo_trajectories = json.load(f)
-            print(f"[WMv2] Loaded {len(self.demo_trajectories)} demo trajectories from {demo_path}")
-    
     def reseed(self, seed):
         """Re-seed all environment workers for a new evaluation run"""
         self.envs.reseed(seed)
@@ -167,11 +148,7 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self.extract_task(text_obs)
 
         full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands, init=True)
-        obs_dict = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}
-        if getattr(self, 'use_world_model_loss', False):
-            obs_dict['obs_segments'] = self.build_obs_segments(text_obs, self.envs.get_admissible_commands, init=True)
-        return obs_dict, infos
-    
+        return {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}, infos
     def step(self, text_actions: List[str]):
         actions, valids = self.projection_f(text_actions, self.envs.get_admissible_commands)
         text_obs, image_obs, rewards, dones, infos = self.envs.step(actions)
@@ -187,8 +164,6 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
             info['is_action_valid'] = to_numpy(valids[i])
 
         next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}
-        if getattr(self, 'use_world_model_loss', False):
-            next_observations['obs_segments'] = self.build_obs_segments(text_obs, self.envs.get_admissible_commands)
         rewards = to_numpy(rewards)
         dones = to_numpy(dones)
 
@@ -204,126 +179,37 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
                 raise ValueError("Task description not found in text observation.")
         
 
-    def _format_demo(self, num_trajs=2, steps_per_traj=3) -> str:
-        """Sample consecutive action-obs sequences from different trajectories."""
-        import random
-        traj_indices = list(range(len(self.demo_trajectories)))
-        random.shuffle(traj_indices)
-        selected = traj_indices[:num_trajs]
-
-        lines = ["Below are example interactions showing what happens after taking actions in a random environment:"]
-        for i, traj_idx in enumerate(selected):
-            demo = self.demo_trajectories[traj_idx]
-            interactions = demo['interactions']
-            # Pick a random starting point for consecutive steps
-            max_start = max(0, len(interactions) - steps_per_traj)
-            start = random.randint(0, max_start)
-            segment = interactions[start:start + steps_per_traj]
-
-            lines.append(f"\nEnvironment {i+1}:")
-            for step in segment:
-                lines.append(f"<action>{step['action']}</action>")
-                lines.append(step['observation'])
-        return "\n".join(lines)
-
     def build_text_obs(self, text_obs: List[str], admissible_actions: List[List[str]], init: bool = False) -> List[str]:
-        """
-        This function builds the text observation for the agent.
-        """
+        """Build the policy prompt for each ALFWorld environment."""
         postprocess_text_obs = []
         if not init and self.config.env.history_length > 0:
             memory_contexts, valid_lens = self.memory.fetch(
-                    self.config.env.history_length,
-                    obs_key="text_obs",
-                    action_key="action")
+                self.config.env.history_length,
+                obs_key="text_obs",
+                action_key="action",
+            )
 
         for i in range(len(text_obs)):
-            # exclude 'help' in admissible_actions[i]
-            reformatted_admissible_actions = "\n ".join(f"'{s}'" for s in admissible_actions[i] if s != 'help')
-
-            if self.use_world_model_demo and self.demo_trajectories:
-                demo_text = self._format_demo()
-                if init or self.config.env.history_length <= 0:
-                    obs = ALFWORLD_TEMPLATE_NO_HIS_WMV2.format(
-                        demo_interactions=demo_text,
-                        current_observation=text_obs[i],
-                        admissible_actions=reformatted_admissible_actions
-                    )
-                else:
-                    obs = ALFWORLD_TEMPLATE_WMV2.format(
-                        demo_interactions=demo_text,
-                        task_description=self.tasks[i],
-                        step_count=len(self.memory[i]),
-                        history_length=valid_lens[i],
-                        action_history=memory_contexts[i],
-                        current_step=len(self.memory[i]) + 1,
-                        current_observation=text_obs[i],
-                        admissible_actions=reformatted_admissible_actions
-                    )
+            reformatted_admissible_actions = "\n ".join(
+                f"'{action}'" for action in admissible_actions[i] if action != "help"
+            )
+            if init or self.config.env.history_length <= 0:
+                obs = ALFWORLD_TEMPLATE_NO_HIS.format(
+                    current_observation=text_obs[i],
+                    admissible_actions=reformatted_admissible_actions,
+                )
             else:
-                if init or self.config.env.history_length <= 0:
-                    obs = ALFWORLD_TEMPLATE_NO_HIS.format(
-                        current_observation=text_obs[i],
-                        admissible_actions=reformatted_admissible_actions
-                    )
-                else:
-                    obs = ALFWORLD_TEMPLATE.format(
-                        task_description=self.tasks[i],
-                        step_count=len(self.memory[i]),
-                        history_length=valid_lens[i],
-                        action_history=memory_contexts[i],
-                        current_step=len(self.memory[i]) + 1,
-                        current_observation=text_obs[i],
-                        admissible_actions=reformatted_admissible_actions
-                    )
-
+                obs = ALFWORLD_TEMPLATE.format(
+                    task_description=self.tasks[i],
+                    step_count=len(self.memory[i]),
+                    history_length=valid_lens[i],
+                    action_history=memory_contexts[i],
+                    current_step=len(self.memory[i]) + 1,
+                    current_observation=text_obs[i],
+                    admissible_actions=reformatted_admissible_actions,
+                )
             postprocess_text_obs.append(obs)
         return postprocess_text_obs
-
-    def build_obs_segments(self, text_obs: List[str], admissible_actions: List[List[str]], init: bool = False) -> List[List]:
-        """
-        Build prompt text as segments, marking which parts are observation text (for WM loss mask).
-        Returns List[List[Tuple[str, bool]]] — for each env, a list of (text, is_obs) tuples.
-        Concatenating all text segments gives the same string as build_text_obs.
-        """
-        all_segments = []
-        if not init and self.config.env.history_length > 0:
-            memory_raw = self.memory.fetch_raw(self.config.env.history_length)
-        else:
-            memory_raw = None
-
-        for i in range(len(text_obs)):
-            reformatted_admissible_actions = "\n ".join(f"'{s}'" for s in admissible_actions[i] if s != 'help')
-            segments = []
-
-            if init or self.config.env.history_length <= 0 or memory_raw is None:
-                # No history template
-                segments.append(("\nYou are an expert agent operating in the ALFRED Embodied Environment.\nYour current observation is: ", False))
-                segments.append((text_obs[i], True))
-                segments.append((f"\nYour admissible actions of the current situation are: [{reformatted_admissible_actions}].\n\nNow it's your turn to take an action.\nYou should first reason step-by-step about the current situation. This reasoning process MUST be enclosed within <think> </think> tags.\nOnce you've finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags.\n", False))
-            else:
-                # History template — build piece by piece
-                records = memory_raw[i]
-                valid_len = len(records)
-                start_idx = len(self.memory._data[i]) - valid_len
-
-                segments.append((f"\nYou are an expert agent operating in the ALFRED Embodied Environment. Your task is to: {self.tasks[i]}\nPrior to this step, you have already taken {len(self.memory[i])} step(s). Below are the most recent {valid_len} observations and the corresponding actions you took: ", False))
-
-                for j, rec in enumerate(records):
-                    step_num = start_idx + j + 1
-                    obs_text = rec["text_obs"]
-                    act_text = rec["action"]
-                    segments.append((f"[Observation {step_num}: '", False))
-                    segments.append((obs_text, True))
-                    segments.append((f"', Action {step_num}: '{act_text}']\n", False))
-
-                segments.append((f"You are now at step {len(self.memory[i]) + 1} and your current observation is: ", False))
-                segments.append((text_obs[i], True))
-                segments.append((f"\nYour admissible actions of the current situation are: [{reformatted_admissible_actions}].\n\nNow it's your turn to take an action.\nYou should first reason step-by-step about the current situation. This reasoning process MUST be enclosed within <think> </think> tags.\nOnce you've finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags.\n", False))
-
-            all_segments.append(segments)
-        return all_segments
-
     def _process_batch(self, batch_idx, total_batch_list, total_infos, success):
         # Find the last entry with active masks
         for i in reversed(range(len(total_batch_list[batch_idx]))):
@@ -759,11 +645,11 @@ def make_envs(config):
         _envs = build_alfworld_envs(alf_config_path, config.env.seed, config.data.train_batch_size, group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
         
         projection_f = partial(alfworld_projection)
-        envs = AlfWorldEnvironmentManager(_envs, projection_f, config, enable_demo=True)
+        envs = AlfWorldEnvironmentManager(_envs, projection_f, config)
         eval_datasets = config.env.alfworld.get('eval_datasets', None)
         if eval_datasets is None or len(eval_datasets) == 0:
             _val_envs = build_alfworld_envs(alf_config_path, config.env.seed + 1000, config.data.val_batch_size, 1, is_train=False, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
-            val_envs = AlfWorldEnvironmentManager(_val_envs, projection_f, config, enable_demo=False)
+            val_envs = AlfWorldEnvironmentManager(_val_envs, projection_f, config)
         else:
             eval_dataset_names = {
                 'eval_in_distribution': 'id',
@@ -775,7 +661,7 @@ def make_envs(config):
                 split_name = eval_dataset_names.get(eval_dataset, eval_dataset)
                 val_env_kwargs = {'eval_dataset': eval_dataset}
                 _val_envs = build_alfworld_envs(alf_config_path, config.env.seed + 1000, config.data.val_batch_size, 1, is_train=False, env_kwargs=val_env_kwargs, resources_per_worker=resources_per_worker)
-                val_envs[split_name] = AlfWorldEnvironmentManager(_val_envs, projection_f, config, enable_demo=False)
+                val_envs[split_name] = AlfWorldEnvironmentManager(_val_envs, projection_f, config)
         return envs, val_envs
     elif "sokoban" in config.env.env_name.lower():
         from agent_system.environments.env_package.sokoban import build_sokoban_envs, sokoban_projection

@@ -4,8 +4,8 @@ ulimit -u 65536
 
 
 # --- Logging setup: output to outputs/<project>/<run>/<timestamp>/ ---
-PROJECT_NAME="verl_agent_webshop_qwen2.5_7b_GRPO"
-EXPERIMENT_NAME="grpo_std_WMv18_clipped0.2_MAE_coef1.0_entropyfilter${WM_ENTROPY_FILTER_RATIO:-0.5}_groupscale_fixmean"
+PROJECT_NAME="verl_agent_webshop_qwen2.5_1.5b"
+EXPERIMENT_NAME="gigpo_paw_webshop_cmae0.2_selector${PAW_SELECTION_RATIO:-0.75}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="./outputs/${PROJECT_NAME}/${EXPERIMENT_NAME}/${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"
@@ -14,7 +14,7 @@ LOG_FILE="${OUTPUT_DIR}/train.log"
 # If not already running in background via nohup, re-exec with nohup
 if [ -z "$_NOHUP_LAUNCHED" ]; then
     export _NOHUP_LAUNCHED=1
-    echo "Launching in background, logging to: ${LOG_FILE}"
+    echo "Launching PaW training, logging to: ${LOG_FILE}"
     nohup bash "$0" "$@" > "$LOG_FILE" 2>&1 &
     echo "PID: $!"
     echo "$!" > "${OUTPUT_DIR}/pid"
@@ -27,26 +27,22 @@ num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment wo
 train_data_size=16
 val_data_size=128
 group_size=8
+mode="mean_norm" # "mean_norm" or "mean_std_norm"
 
-DATA_HOME=./datasets
+DATA_HOME=./datasets/webshop_my
 MODEL_HUB=${MODEL_HUB:-$HOME/models}
-MODEL_PATH=$MODEL_HUB/Qwen2.5-7B-Instruct
+MODEL_PATH=$MODEL_HUB/Qwen2.5-1.5B-Instruct
 
 # We only use data preparation to indicate the modality and the data size.
 python3 -m examples.data_preprocess.prepare \
     --mode 'text' \
     --train_data_size $train_data_size \
-    --val_data_size $((val_data_size * 2)) \
+    --val_data_size $((val_data_size * 3)) \
     --local_dir $DATA_HOME/data/verl-agent/
 
 
-# WMv14 + group-scaled clipped MAE:
-#   - Clipped MAE: per-token loss = (1 - p) * I[p <= margin_prob]
-#     (world_model_loss_type=mae + margin_prob=0.2; margin_mean_fix=False)
-#   - world_model_coef_group_scale=True scales the WM coefficient by group.
-#   - base coef = 1.0
-CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7} python3 -m verl.trainer.main_ppo \
-    algorithm.adv_estimator=grpo \
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} python3 -m verl.trainer.main_ppo \
+    algorithm.adv_estimator=gigpo \
     data.train_files=$DATA_HOME/data/verl-agent/text/train.parquet \
     data.val_files=$DATA_HOME/data/verl-agent/text/test.parquet \
     data.train_batch_size=$train_data_size \
@@ -62,7 +58,7 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7} python3 -m verl.trainer.ma
     actor_rollout_ref.actor.ppo_mini_batch_size=64 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=8 \
     actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=0.001 \
+    actor_rollout_ref.actor.kl_loss_coef=0.01 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
@@ -80,18 +76,16 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7} python3 -m verl.trainer.ma
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     actor_rollout_ref.actor.use_invalid_action_penalty=True \
     actor_rollout_ref.actor.invalid_action_penalty_coef=0.1 \
-    +actor_rollout_ref.actor.use_world_model_loss=True \
-    +actor_rollout_ref.actor.world_model_loss_coef=1.0 \
-    +actor_rollout_ref.actor.world_model_margin_prob=0.2 \
-    +actor_rollout_ref.actor.world_model_loss_type=mae \
-    +actor_rollout_ref.actor.world_model_margin_mean_fix=True \
-    +actor_rollout_ref.actor.world_model_obs_mode=llm_predict \
-    +actor_rollout_ref.actor.world_model_coef_group_scale=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter=True \
-    +actor_rollout_ref.actor.world_model_entropy_filter_ratio=${WM_ENTROPY_FILTER_RATIO:-0.5} \
-    +actor_rollout_ref.actor.world_model_loss_dedup=True \
+    actor_rollout_ref.actor.paw.enabled=True \
+    actor_rollout_ref.actor.paw.selection_ratio=${PAW_SELECTION_RATIO:-0.75} \
+    actor_rollout_ref.actor.paw.loss_type=cmae \
+    actor_rollout_ref.actor.paw.cmae_threshold=0.2 \
+    actor_rollout_ref.actor.paw.loss_coefficient=1.0 \
+    actor_rollout_ref.actor.paw.reward_adaptive=True \
     algorithm.use_kl_in_reward=False \
-    algorithm.norm_adv_by_std_in_grpo=True \
+    algorithm.gamma=0.95 \
+    algorithm.gigpo.step_advantage_w=1.0 \
+    algorithm.gigpo.mode=$mode \
     env.env_name=Webshop \
     env.seed=0 \
     env.max_steps=15 \
@@ -102,10 +96,9 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7} python3 -m verl.trainer.ma
     trainer.logger=['console'] \
     trainer.project_name=$PROJECT_NAME \
     trainer.experiment_name=$EXPERIMENT_NAME \
-    trainer.n_gpus_per_node=4 \
+    trainer.n_gpus_per_node=2 \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
-    trainer.max_actor_ckpt_to_keep=5 \
     trainer.test_freq=10 \
     trainer.total_epochs=160 \
     trainer.val_before_train=False $@
