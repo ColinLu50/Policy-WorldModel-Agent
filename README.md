@@ -33,23 +33,15 @@ PaW reuses on-policy agent rollouts to jointly train action selection and next-o
 
 PaW jointly optimizes policy learning and next-observation prediction in the same model:
 
-$$
-\mathcal{L}_{\mathrm{PaW}}(\theta)
-=
-\mathcal{L}_{\mathrm{RL}}(\theta)
-+
-\lambda_{\mathrm{WM}}\mathcal{L}_{\mathrm{WM}}(\theta).
-$$
+```math
+\mathcal{L}_{\mathrm{PaW}}(\theta) = \mathcal{L}_{\mathrm{RL}}(\theta) + \lambda_{\mathrm{WM}}\mathcal{L}_{\mathrm{WM}}(\theta).
+```
 
 For an observation containing $N$ tokens, PaW computes the auxiliary objective with clipped mean absolute error (CMAE):
 
-$$
-\mathcal{L}_{\mathrm{WM}}^{\mathrm{CMAE}}
-=
-\frac{1}{N}
-\sum_{i=1}^{N}
-(1-p_i)\,\mathbf{1}[p_i \leq \rho],
-$$
+```math
+\mathcal{L}_{\mathrm{WM}}^{\mathrm{CMAE}} = \frac{1}{N}\sum_{i=1}^{N}(1-p_i)\,\mathbf{1}[p_i \leq \rho].
+```
 
 where $p_i$ is the predicted probability of the $i$-th observation token and $\rho=0.2$. The denominator includes all observation tokens. By default, PaW deduplicates transitions, retains the top $75\%$ by action uncertainty, and adjusts the auxiliary weight using rollout-group reward.
 
